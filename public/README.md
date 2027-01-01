@@ -120,5 +120,5 @@ rm -r ki-blood
 
 ## Terms
 
-Free to download, run and pass on unchanged, at work too. It is a test version and comes without any warranty. The source is not
-published yet. Parts by others: `NOTICES.md`.
+AGPL-3.0-or-later: https://github.com/xamresor/knowledge-index-blood holds the source and the license. It is a test version and comes without any warranty.
+Parts by others: `NOTICES.md`.
