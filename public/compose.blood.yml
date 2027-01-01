@@ -1,0 +1,81 @@
+# The Knowledge Index server in Blood, next to the usual one. Use it together with compose.postgres.yml (setup.sh does):
+#   docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml up -d --build blood
+# It reads the same database, vectors and code as the usual server and changes nothing there.
+# Its own volume ki-blood-state keeps the journal and the keys made on the admin pages.
+services:
+  blood:
+    build: ${KI_BLOOD_DIR:-./ki-blood}
+    image: ki-blood:0.4.0
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 200
+    depends_on:
+      db: {condition: service_healthy}
+      embed: {condition: service_started}
+      blood-sandbox: {condition: service_started}
+    ports:
+      - "127.0.0.1:${KI_BLOOD_PORT:-8901}:8901"    # this machine only
+    environment:
+      KI_DB_URL: postgres://ki_reader:${KI_BLOOD_DB_PASSWORD:?run ki-blood/setup.sh first}@db:5432/${KI_DB_NAME:-ki}?sslmode=disable
+      KI_EMBED_URL: http://embed:11435/v1
+      KI_ACCESS: /etc/kib/access.json
+      KI_PORT: "8901"
+      KI_DESKS: ${KI_BLOOD_DESKS:-2}               # working processes, one more stays in reserve
+      KI_WORKERS: ${KI_BLOOD_WORKERS:-6}           # questions one process answers at once
+      KI_LOG: ${KI_BLOOD_LOG:-info}                # debug, info, warn, error; only debug writes the words of a question
+      KI_DEBUG: ${KI_BLOOD_DEBUG:-false}           # true: a key that sees everything reads the whole error
+      KI_SOURCES: /var/lib/knowledge-index/cache/sources.json
+      KI_COCHANGE: /var/lib/knowledge-index/graphify-out/cochange.json
+      KI_SANDBOX_SOCKET: /run/ki-sandbox/sandbox.sock
+      KI_STATE: /var/lib/kib
+      KI_JOURNAL_DAYS: ${KI_BLOOD_JOURNAL_DAYS:-90}        # 0: for ever
+      KI_JOURNAL_WORDS: ${KI_BLOOD_JOURNAL_WORDS:-false}   # true: the words of the questions are kept, too
+      # the admin pages: a key, the company account (single sign-on, README.md), or both
+      KI_LOCAL_LOGIN: ${KI_BLOOD_LOCAL_LOGIN:-on}
+      KI_SSO: ${KI_BLOOD_SSO:-on}                          # does nothing until the issuer is set
+      KI_PUBLIC_URL: ${KI_BLOOD_PUBLIC_URL:-}
+      KI_SSO_ISSUER: ${KI_BLOOD_SSO_ISSUER:-}
+      KI_SSO_CLIENT_ID: ${KI_BLOOD_SSO_CLIENT_ID:-}
+      KI_SSO_CLIENT_SECRET: ${KI_BLOOD_SSO_CLIENT_SECRET:-}
+      KI_SSO_ADMINS: ${KI_BLOOD_SSO_ADMINS:-}
+      KI_SSO_EMAIL_DOMAINS: ${KI_BLOOD_SSO_EMAIL_DOMAINS:-}
+      KI_SSO_LABEL: ${KI_BLOOD_SSO_LABEL:-}
+      KI_SSO_SCOPES: ${KI_BLOOD_SSO_SCOPES:-}
+      KI_SSO_GROUPS_CLAIM: ${KI_BLOOD_SSO_GROUPS_CLAIM:-}
+      KI_SSO_TRUST_EMAIL: ${KI_BLOOD_SSO_TRUST_EMAIL:-off}
+    volumes:
+      - ki-blood-state:/var/lib/kib
+      - ${KI_BLOOD_DIR:-./ki-blood}/access:/etc/kib:ro
+      - ki-blood-run:/run/ki-sandbox
+      - ki-data:/var/lib/knowledge-index:ro
+      - ${KI_CODE_DIR:-./code}:/code:ro
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+  # Where the programs of run_code run: no network, none of your files, a way out only through the socket.
+  blood-sandbox:
+    image: ${KI_IMAGE:-ghcr.io/xamresor/postgres-knowledge-index:latest}
+    command: ["node", "/opt/ki/sandbox/socket-server.mjs"]
+    healthcheck: {disable: true}
+    init: true
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 100
+    environment: {KI_SANDBOX_SOCKET: /run/ki-sandbox/sandbox.sock, KI_SANDBOX_MAX: "4"}
+    volumes:
+      - ki-blood-run:/run/ki-sandbox
+      - ${KI_BLOOD_DIR:-./ki-blood}/socket-server.mjs:/opt/ki/sandbox/socket-server.mjs:ro
+    logging: {driver: json-file, options: {max-size: 1m, max-file: "2"}}
+
+volumes:
+  ki-blood-state:
+  # one socket, in memory, owned by the user both containers run as
+  ki-blood-run:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "uid=10001,gid=10001,mode=0700"}

@@ -1,0 +1,192 @@
+/// Exact text: the lines that match a regular expression, and reading one file or document.
+namespace kib
+
+/// Postgres writes a word's edge as `\y`; everybody else writes `\b`.
+pub fn for_postgres(pattern: str) -> str {
+    let b: [u8] = pattern
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            out.push('\\')
+            out.push(if b[i + 1] == 'b' { 'y' } else if b[i + 1] == 'B' { 'Y' } else { b[i + 1] })
+            i += 2
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_slice(out) ?? pattern.clone()
+}
+
+/// `*.php`, `contracts/**` -> a regular expression over the whole path.
+pub fn glob_to_regex(glob_: str) -> str {
+    if glob_.is_empty() { return "" }
+    let out = if glob_.contains("/") { "^" } else { "(^|/)" }
+    let stars: u64 = 0
+    for c in "$glob_\u{0}".chars() {
+        if c == 42 { stars += 1; continue }
+        if stars > 0 { out.push(if stars > 1 { ".*" } else { "[^/]*" }); stars = 0 }
+        if c == 0 { break }
+        if c == 63 { out.push("[^/]"); continue }
+        if !std.text.is_alphanumeric(c) && c < 128 && c != 47 && c != 95 && c != 45 { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("$$")
+    out
+}
+
+/// `app/Models` -> a regular expression for that folder and all under it, or that one file.
+pub fn folder_to_regex(path: str) -> str {
+    let p = std.text.trim_matches(path.trim(), "/")
+    if p.is_empty() || p == "." { return "" }
+    let out = "^"
+    for c in p.chars() {
+        if !std.text.is_alphanumeric(c) && c < 128 && c != '/' && c != '_' && c != '-' { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("(/|$$)")
+    out
+}
+
+/// `path_rx` and `folder_rx` narrow the files, empty = any.
+pub struct GrepAsk { pattern: str, path_rx: str, folder_rx: str, fold: bool, most: u64, mode: str }
+
+/// Lines of the indexed code and documents. The place is checked before the text is read, so a hidden file is
+/// neither shown nor counted. In documents a letter stands for its accented forms too, in code it is exact.
+pub fn grep(mut c: pg.Conn, g: Grantee, only: [str], a: GrepAsk, code: bool, docs: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let bare = if a.pattern.starts_with("(?i)") { a.pattern[4..a.pattern.len()].clone() } else { a.pattern.clone() }
+    let exact = for_postgres(bare)
+    let op = if a.fold || a.pattern.starts_with("(?i)") { "~*" } else { "~" }
+    let out = ""
+    let total: u64 = 0
+    let files: u64 = 0
+    let silent: u64 = 0      // halves of the index that hold no text at all
+    for part in 0..2 {
+        let is_code: bool = part == 0
+        let rx = if is_code { exact.clone() } else { any_accent(exact) }
+        if (is_code && !code) || (!is_code && !docs) { continue }
+        if if is_code { no_code_text(mut c)? } else { no_docs_text(mut c)? } {
+            out.push("${if is_code { NO_CODE_TEXT } else { NO_DOCS_TEXT }}\n")
+            silent += 1
+            continue
+        }
+        let sql = if is_code { "SELECT project, path, '' FROM code_files WHERE content $op $$1 AND ($$2 = '' OR path ~ $$2) AND ($$3 = '' OR path ~ $$3) AND path !~ '(^|/)\\.env' AND path !~ '(^|/)bootstrap/cache/' ORDER BY project, path COLLATE \"C\"" }
+            else { "SELECT substr(d.collection, 4), d.path, d.hash FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection LIKE 'ki-%' AND t.doc $op $$1 AND ($$2 = '' OR d.path ~ $$2) AND ($$3 = '' OR d.path ~ $$3) ORDER BY 1, d.path COLLATE \"C\"" }
+        let f = ask(mut c, sql, [text("(?n)$rx"), text(a.path_rx), text(a.folder_rx)])?
+        for i in 0..f.len() {
+            let project = f.s(i, 0)
+            let path = f.s(i, 1)
+            if !g.sees(project, path) || (only.len() > 0 && !has(only, project)) { continue }
+            files += 1
+            if total >= a.most { continue }
+            let at = if is_code { "$project:$path" } else { "ki-$project/$path" }
+            if a.mode == "files" { total += 1; out.push("$at\n"); continue }
+            let from = if is_code { "SELECT content AS t FROM code_files WHERE project = $$2 AND path = $$3" } else { "SELECT doc AS t FROM doc_content WHERE hash = $$3 AND $$2 <> ''" }
+            let m = ask(mut c, "SELECT x.n, left(x.line, 300) FROM ($from) s CROSS JOIN LATERAL regexp_split_to_table(s.t, E'\\n') WITH ORDINALITY AS x(line, n) WHERE x.line $op $$1 ORDER BY x.n LIMIT ${if a.mode == "count" { 100_000u64 } else { a.most - total }}", [text(rx), text(project), text(if is_code { path.clone() } else { f.s(i, 2) })])?
+            if a.mode == "count" { total += 1; out.push("$at:${m.len()}\n"); continue }
+            for k in 0..m.len() {
+                if total >= a.most { break }
+                total += 1
+                out.push("$at:${m.s(k, 0)}:${m.s(k, 1).trim_start()}\n")
+            }
+        }
+    }
+    // nothing could be searched: say only that
+    if silent > 0 && silent == (if code { 1u64 } else { 0u64 }) + (if docs { 1u64 } else { 0u64 }) { return std.text.trim_end(out) }
+    if total == 0 {
+        if a.path_rx.is_empty() && a.folder_rx.is_empty() { return "${out}(no matches)" }
+        // a wrong folder must not read like a text that is nowhere
+        let f = ask(mut c, "SELECT project, path FROM code_files WHERE $$3 <> '' AND ($$1 = '' OR path ~ $$1) AND ($$2 = '' OR path ~ $$2) UNION ALL SELECT substr(collection, 4), path FROM doc_documents WHERE $$4 <> '' AND active AND collection LIKE 'ki-%' AND ($$1 = '' OR path ~ $$1) AND ($$2 = '' OR path ~ $$2)",
+            [text(a.path_rx), text(a.folder_rx), text(if code { "1" } else { "" }), text(if docs { "1" } else { "" })])?
+        for i in 0..f.len() { if g.sees(f.s(i, 0), f.s(i, 1)) && (only.len() == 0 || has(only, f.s(i, 0))) { return "${out}(no matches)" } }
+        return "${out}(no indexed file you may see fits this 'path' or 'glob'; paths start at the project's folder, as in app/Models)"
+    }
+    if total >= a.most { out.push("\n(stopped at ${a.most} lines, $files files match: raise 'limit' or narrow the pattern)") } else { out.push("\n($files files match)") }
+    out
+}
+
+/// `a/b.ts:12` -> the path and the line.
+pub fn split_line(path: str) -> (str, u64) {
+    let p = path.trim()
+    if (try p.rfind(":")) is .Ok(at) {
+        let tail = p[at + 1..p.len()].clone()
+        let first = tail.split("-")[0].clone()
+        if (try pg.decode_i64(first)) is .Ok(n) { if n > 0 { return (p[0..at].clone(), n.to_u64()) } }
+    }
+    (p, 0)
+}
+
+priv fn numbered(rows: [str], from: u64, count: u64) -> str {
+    let out = ""
+    let end = std.num.min(from - 1 + count, rows.len())
+    for i in from - 1..end { out.push("${i + 1}| ${short(rows[i], 1000)}\n") }
+    if end < rows.len() { out.push("... (more below: line ${end + 1} of ${rows.len()})") }
+    out
+}
+
+pub fn code_read(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let (p, at) = split_line(path)
+    let project = ""
+    let rel = p.clone()
+    if (try p.find(":")) is .Ok(k) { project = p[0..k].clone(); rel = p[k + 1..p.len()].clone() }
+    // a full path of this or another machine: the longest known path it ends with
+    let r = ask(mut c, "SELECT project, path FROM code_files WHERE ($$1 = '' OR project = $$1) AND (path = $$2 OR right($$2, length(path) + 1) = '/' || path OR right(path, length($$2) + 1) = '/' || $$2) AND path !~ '(^|/)\\.env' ORDER BY path <> $$2, length(path) DESC", [text(project), text(rel)])?
+    for i in 0..r.len() {
+        if !g.sees(r.s(i, 0), r.s(i, 1)) { continue }
+        let rows = file_lines(mut c, r.s(i, 0), r.s(i, 1))?
+        let from = std.num.max(if line > 0 { line } else { at }, 1)
+        if from > rows.len() { return "(the file has ${rows.len()} lines)" }
+        return "${r.s(i, 0)}:${r.s(i, 1)}:$from\n${numbered(rows, from, count)}"
+    }
+    if no_code_text(mut c)? { return NO_CODE_TEXT.clone() }
+    "(no such file in the indexed code you may see: $path)"
+}
+
+pub fn docs_get(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64, section: str, whole: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let (p, at) = split_line(path)
+    let want = p.replace("qmd://", "")
+    let r = ask(mut c, "SELECT substr(collection, 4), path, title, hash FROM doc_documents WHERE active AND collection LIKE 'ki-%' AND (collection || '/' || path = $$1 OR ($$1 NOT LIKE 'ki-%' AND (path = $$1 OR right($$1, length(path) + 1) = '/' || path OR right(path, length($$1) + 1) = '/' || $$1 OR left(hash, 6) = ltrim($$1, '#')))) ORDER BY collection || '/' || path <> $$1, length(path) DESC", [text(want)])?
+    for i in 0..r.len() {
+        if !g.sees(r.s(i, 0), r.s(i, 1)) { continue }
+        let body = body_of(mut c, r.s(i, 3))?
+        if body.is_empty() && no_docs_text(mut c)? { return NO_DOCS_TEXT.clone() }
+        let rows = std.text.lines(body)
+        let head = "ki-${r.s(i, 0)}/${r.s(i, 1)}\nTitle: ${r.s(i, 2)}\n---\n"
+        let from = if line > 0 { line } else { at }
+        if !section.is_empty() {
+            let key = fold(std.text.trim_matches(section, "# "))
+            for k in 0..rows.len() {
+                if !rows[k].starts_with("#") || !fold(rows[k]).contains(key) { continue }
+                let level = rows[k].len() - std.text.trim_matches(rows[k], "#").len()
+                let end = k + 1
+                while end < rows.len() && !(rows[end].starts_with("#") && rows[end].len() - std.text.trim_matches(rows[end], "#").len() <= level) { end += 1 }
+                return "$head${numbered(rows, k + 1, std.num.min(end - k, 400))}"
+            }
+            return "$head(no heading holds '$section')"
+        }
+        if from > 0 {
+            if from > rows.len() { return "$head(the document has ${rows.len()} lines)" }
+            return "$head${numbered(rows, from, count)}"
+        }
+        if whole || body.len() <= 16_000 { return "$head${numbered(rows, 1, std.num.max(rows.len(), 1))}" }
+        let out = "$head(${rows.len()} lines; headings:)\n"
+        for k in 0..rows.len() { if rows[k].starts_with("#") { out.push("${k + 1}| ${short(rows[k], 200)}\n") } }
+        out.push("\n${numbered(rows, 1, 30)}")
+        return out
+    }
+    "(document not found in your projects)"
+}
+
+test "a pattern and a glob are written for Postgres" {
+    assert for_postgres("\\bfoo\\b\\.") == "\\yfoo\\y\\."
+    assert glob_to_regex("*.php") == "(^|/)[^/]*\\.php$$"
+    assert folder_to_regex("app/Models/") == "^app/Models(/|$$)"
+    assert folder_to_regex("./") == ""
+    assert folder_to_regex("a.b") == "^a\\.b(/|$$)"
+    assert glob_to_regex("contracts/**") == "^contracts/.*$$"
+    assert glob_to_regex("лог*.md") == "(^|/)лог[^/]*\\.md$$"
+    let (p, n) = split_line("web:src/a.ts:12-40")
+    assert p == "web:src/a.ts"
+    assert n == 12
+}

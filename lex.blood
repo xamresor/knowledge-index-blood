@@ -1,0 +1,236 @@
+/// Words of a question, split the way the index was built: FTS5 `porter unicode61` (the build is
+/// `knowledge-index-pg/bin/pg_lex.py`; `tests/test_same.py` compares the two).
+namespace kib
+
+/// Small Latin letters with one accent, and the same letters without it, place by place.
+priv const ACCENTED: str = "àáâãäåçèéêëìíîïñòóôõöùúûüýÿāăąćĉċčďēĕėęěĝğġģĥĩīĭįĵķĺļľńņňōŏőŕŗřśŝşšţťũūŭůűųŵŷźżžơưǎǐǒǔǧǩǫǰǵǹȁȃȅȇȉȋȍȏȑȓȕȗșțȟȧȩȯȳḁḃḅḇḋḍḏḑḓḙḛḟḡḣḥḧḩḫḭḱḳḵḷḻḽḿṁṃṅṇṉṋṕṗṙṛṟṡṣṫṭṯṱṳṵṷṽṿẁẃẅẇẉẋẍẏẑẓẕẖẗẘẙạảẹẻẽỉịọỏụủỳỵỷỹ"
+priv const PLAIN: str = "aaaaaaceeeeiiiinooooouuuuyyaaaccccdeeeeegggghiiiijklllnnnooorrrssssttuuuuuuwyzzzouaiougkojgnaaeeiioorruusthaeoyabbbdddddeefghhhhhikkklllmmmnnnnpprrrssttttuuuvvwwwwwxxyzzzhtwyaaeeeiioouuyyyy"
+
+/// One phrase of a keyword query: stemmed tokens in a row. `prefix`: the last one may go on.
+@derive(Eq, Show)
+pub struct Phrase { tokens: Vec<str>, prefix: bool }
+
+priv const STOP: str = " и в во не что он на я с со как а то все она так его но да ты к у же вы за бы по только ее мне было вот от меня еще нет о из ему теперь когда даже ну ли если или ни быть был него до вас нибудь опять уж вам ведь там потом себя ничего ей может они тут где есть надо ней для мы тебя их чем была сам чтоб без будто чего раз тоже себе под будет ж тогда кто этот того потому этого какой совсем ним здесь этом один почти мой тем чтобы нее сейчас были куда зачем всех никогда можно при наконец два об другой хоть после над больше тот через эти нас про всего них какая много разве три эту моя впрочем хорошо свою этой перед иногда лучше чуть том нельзя такой им более всегда конечно всю между каком какие наш наши ваш свой каким каких a an the and or of to in is are was were be been for on at by with from as it its this that these those what which who whom whose how why when where does do did can could should would will shall may might must not no yes we you they i he she our your their there here about into over than then so if but "
+
+pub fn is_stop(w: str) -> bool { STOP.contains(" $w ") }
+
+priv fn code(c: std.text.Char) -> u32 { c }
+
+priv fn is_word(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) }
+
+/// A combining accent: it belongs to the letter before it and is dropped.
+priv fn is_mark(c: std.text.Char) -> bool { code(c) >= 0x300 && code(c) <= 0x331 }
+
+/// Lower case, and a Latin letter with one accent becomes its plain letter.
+pub fn fold(s: str) -> str {
+    let low = std.text.lower(s)
+    if std.text.is_ascii(low) { return low }
+    let out = ""
+    for c in low.chars() {
+        if code(c) < 128 { std.text.push_char(mut out, c); continue }
+        let at: u64 = 0
+        let hit = false
+        for a in ACCENTED.chars() {
+            if a == c { hit = true; break }
+            at += 1
+        }
+        if hit { out.push(PLAIN[at..at + 1]) } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// The folded words of a text, without stemming.
+pub fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in fold(text).chars() {
+        if is_word(c) {
+            std.text.push_char(mut cur, c)
+        } else if !is_mark(c) && !cur.is_empty() {
+            out.push(cur.clone())
+            cur = ""
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+pub fn tokens_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words_of(text) { out.push(stem(w)) }
+    out
+}
+
+// ------------------------------------------------------------------ Porter's stemmer, as FTS5 has it
+
+priv fn vowel(c: u8, y: bool) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || (y && c == 'y')
+}
+
+/// The place after the first vowel-consonant pair in `z[from..n]`, 0 when there is none.
+priv fn gobble(z: [u8], from: u64, n: u64, was_cons: bool) -> u64 {
+    let cons = was_cons
+    let i = from
+    while i < n {
+        cons = !vowel(z[i], cons)
+        if !cons { break }
+        i += 1
+    }
+    i += 1
+    while i < n {
+        cons = !vowel(z[i], cons)
+        if cons { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+priv fn m_gt0(z: [u8], n: u64) -> bool { gobble(z, 0, n, false) > 0 }
+priv fn m_gt1(z: [u8], n: u64) -> bool {
+    let k = gobble(z, 0, n, false)
+    k > 0 && gobble(z, k, n, true) > 0
+}
+priv fn m_eq1(z: [u8], n: u64) -> bool {
+    let k = gobble(z, 0, n, false)
+    k > 0 && gobble(z, k, n, true) == 0
+}
+
+priv fn ostar(z: [u8], n: u64) -> bool {
+    let e = z[n - 1]
+    if e == 'w' || e == 'x' || e == 'y' { return false }
+    let mask: u64 = 0
+    let cons = false
+    for i in 0..n {
+        cons = !vowel(z[i], cons)
+        mask = ((mask << 1) & 7) + (if cons { 1 } else { 0 })
+    }
+    mask == 5
+}
+
+priv fn has_vowel(z: [u8], n: u64) -> bool {
+    for i in 0..n { if vowel(z[i], i > 0) { return true } }
+    false
+}
+
+priv fn ends(z: [u8], s: str) -> bool { z.len() > s.len() && std.bytes.eq(z[z.len() - s.len()..z.len()], s) }
+
+priv fn swap(mut z: Vec<u8>, cut: u64, with: str) {
+    z.truncate(z.len() - cut)
+    z.push_bytes(with)
+}
+
+/// `suffix>replacement` pairs; the first suffix that fits decides, applied or not.
+priv fn step(mut z: Vec<u8>, rules: str, twice: bool) {
+    for rule in rules.split(" ") {
+        let at = rule.find(">") ?? 0
+        let suffix = rule[0..at]
+        if !ends(z, suffix) { continue }
+        let n = z.len() - suffix.len()
+        let ok = if suffix == "ion" { (z[n - 1] == 's' || z[n - 1] == 't') && m_gt1(z, n) } else if twice { m_gt1(z, n) } else { m_gt0(z, n) }
+        if ok { swap(mut z, suffix.len(), rule[at + 1..rule.len()]) }
+        return
+    }
+}
+
+pub fn stem(token: str) -> str {
+    if token.len() > 64 || token.len() < 3 { return token.clone() }
+    let z: Vec<u8> = std.bytes.of_str(token)
+    let n = z.len()
+    if z[n - 1] == 's' {
+        if z[n - 2] == 'e' {
+            let two = (n > 4 && z[n - 4] == 's' && z[n - 3] == 's') || (n > 3 && z[n - 3] == 'i')
+            z.truncate(if two { n - 2 } else { n - 1 })
+        } else if z[n - 2] != 's' { z.truncate(n - 1) }
+    }
+    let again = false
+    if z.len() >= 2 {
+        let m = z.len()
+        if z[m - 2] == 'e' {
+            if ends(z, "eed") { if m_gt0(z, m - 3) { z.truncate(m - 1) } }
+            else if ends(z, "ed") && has_vowel(z, m - 2) { z.truncate(m - 2); again = true }
+        } else if ends(z, "ing") && has_vowel(z, m - 3) { z.truncate(m - 3); again = true }
+    }
+    if again {
+        if ends(z, "at") || ends(z, "bl") || ends(z, "iz") { z.push('e') }
+        else {
+            let m = z.len()
+            let c = z[m - 1]
+            if !vowel(c, false) && c != 'l' && c != 's' && c != 'z' && m > 1 && z[m - 2] == c { z.truncate(m - 1) }
+            else if m_eq1(z, m) && ostar(z, m) { z.push('e') }
+        }
+    }
+    let m = z.len()
+    if z[m - 1] == 'y' && has_vowel(z, m - 1) { z[m - 1] = 'i' }
+    step(mut z, "ational>ate tional>tion enci>ence anci>ance izer>ize logi>log bli>ble alli>al entli>ent eli>e ousli>ous ization>ize ation>ate ator>ate alism>al iveness>ive fulness>ful ousness>ous aliti>al iviti>ive biliti>ble", false)
+    step(mut z, "ical>ic ness> icate>ic iciti>ic ful> ative> alize>al", false)
+    step(mut z, "al> ance> ence> er> ic> able> ible> ant> ement> ment> ent> ion> ou> ism> ate> iti> ous> ive> ize>", true)
+    let k = z.len()
+    if z[k - 1] == 'e' && (m_gt1(z, k - 1) || (m_eq1(z, k - 1) && !ostar(z, k - 1))) { z.truncate(k - 1) }
+    let l = z.len()
+    if l > 1 && z[l - 1] == 'l' && z[l - 2] == 'l' && m_gt1(z, l - 1) { z.truncate(l - 1) }
+    std.text.from_utf8_slice(z) ?? token.clone()
+}
+
+// ------------------------------------------------------------------ a question -> keyword queries
+
+/// Content words of a question, in order, each once, without stop words, at most 12.
+pub fn terms_of(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let low = "${std.text.lower(q)} "
+    for c in low.chars() {
+        let u = code(c)
+        if is_word(c) || u == 95 || u == 45 || u == 46 || u == 47 { std.text.push_char(mut cur, c); continue }
+        if cur.len() > 1 {
+            let w = std.text.trim_matches(cur, "./-")
+            if w.len() > 0 && !is_stop(w) && !out.contains(w) && out.len() < 12 { out.push(w) }
+        }
+        cur = ""
+    }
+    out
+}
+
+priv fn keep_term(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if is_word(c) || code(c) == 39 || code(c) == 95 { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// One word of the question as the keyword search asks for it: `a-b` is a phrase, any other word may go on.
+pub fn phrase_of(w: str) -> Phrase {
+    let dashed = w.contains("-") && !w.contains(".") && !w.contains("/") && !w.contains("_")
+    if dashed { return Phrase { tokens: tokens_of(w), prefix: false } }
+    Phrase { tokens: tokens_of(keep_term(w)), prefix: true }
+}
+
+/// The same word as the grade counts it: every part of `a.b`, `a/b`, `a_b` in a row.
+pub fn grade_phrase(w: str) -> Phrase {
+    let t = tokens_of(w)
+    let one = t.len() == 1
+    Phrase { tokens: t, prefix: one }
+}
+
+/// The digits of a number written with dots, dashes or slashes (`2021-43-01`), or `""`.
+pub fn joined_number(w: str) -> str {
+    let b: [u8] = w
+    let out = ""
+    let seps: u64 = 0
+    for i in 0..b.len() {
+        if std.text.is_ascii_digit(b[i]) { out.push(w[i..i + 1]) }
+        else if (b[i] == '-' || b[i] == '.' || b[i] == '/') && i > 0 && i + 1 < b.len() && std.text.is_ascii_digit(b[i - 1]) && std.text.is_ascii_digit(b[i + 1]) { seps += 1 }
+        else { return "" }
+    }
+    if seps == 0 { "" } else { out }
+}
+
+test "words are folded and stemmed as FTS5 does it" {
+    assert tokens_of("Cenrādis, running ponies; relational-databases") == ["cenradi", "run", "poni", "relat", "databas"]
+    assert tokens_of("домашнего сервера") == ["домашнего", "сервера"]
+}
+
+test "a question becomes its content words" {
+    assert terms_of("How is the doc-search index built, v2.5?") == ["doc-search", "index", "built", "v2.5"]
+    assert phrase_of("doc-search") == Phrase { tokens: ["doc", "search"], prefix: false }
+    assert joined_number("2021-43-01") == "20214301"
+    assert joined_number("v2.5") == ""
+}

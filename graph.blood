@@ -1,0 +1,164 @@
+/// One symbol and what it is tied to, and what would feel a change of it.
+namespace kib
+
+priv const BACK: str = "{calls,indirect_call,references,imports,imports_from,re_exports,inherits,extends,implements,uses,mixes_in,embeds,http_request,eloquent,fk,sql,defines_table,documents}"
+
+priv struct Node { id: str, label: str, kind: str, project: str, src: str }
+
+priv fn tag(conf: str, origin: str, confirmed: str) -> str {
+    if conf == "EXTRACTED" && (origin == "ki-scip" || confirmed == "ki-scip") { return "scip" }
+    match conf { "EXTRACTED" => "ext", "INFERRED" => "inf", "DERIVED" => "der", "" => "", _ => std.text.lower(conf) }
+}
+
+priv fn sees_node(g: Grantee, n: Node) -> bool { g.all || (!n.src.is_empty() && g.sees(n.project, n.src)) }
+
+/// `Customer`, `.create()`, `OrderService.create`, `OrderService::create`, `api:Customer`, or a node id. An exact
+/// name wins over the same letters in another case.
+priv fn find(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str) -> Vec<Node> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let name = symbol.trim().replace("::", ".")
+    let pin = ""
+    if !symbol.contains("::") {
+        if (try name.find(":")) is .Ok(at) { pin = name[0..at].clone(); name = name[at + 1..name.len()].clone() }
+    }
+    if name.ends_with("()") { name = name[0..name.len() - 2].clone() }
+    name = std.text.trim_matches(name, ".")
+    let cls = ""
+    if (try name.rfind(".")) is .Ok(at) {
+        let end = name[at + 1..name.len()].clone()
+        if !" php vue ts tsx js jsx mjs md json py blood ".contains(" $end ") { cls = name[0..at].clone(); name = end }
+    }
+    let r = ask(mut c, "SELECT n.id, n.label, n.type, n.project, coalesce(n.attrs->>'source_file', '') FROM nodes n WHERE n.build_id = $$1::bigint AND n.type <> 'domain' AND (n.id = $$2 OR lower(n.label) = ANY ($$3::text[])) AND ($$4 = '' OR EXISTS (SELECT 1 FROM edges e JOIN nodes k ON k.build_id = e.build_id AND k.id = e.source WHERE e.build_id = n.build_id AND e.target = n.id AND e.relation IN ('method', 'contains') AND k.label = $$4)) ORDER BY n.seq LIMIT 400",
+        [text("$build"), text(symbol.trim()), list([std.text.lower(name), std.text.lower("$name()"), std.text.lower(".$name()"), std.text.lower(".$name")]), text(cls)])?
+    let same: Vec<Node> = []
+    let other: Vec<Node> = []
+    for i in 0..r.len() {
+        let n = Node { id: r.s(i, 0), label: r.s(i, 1), kind: r.s(i, 2), project: r.s(i, 3), src: r.s(i, 4) }
+        if !sees_node(g, n) || (!pin.is_empty() && n.project != pin) || (only.len() > 0 && !has(only, n.project)) { continue }
+        let bare_ = std.text.trim_matches(n.label, ".").replace("()", "")
+        if n.id == symbol.trim() { return [n] }
+        if bare_ == name { same.push(n) } else { other.push(n) }
+    }
+    // a class means the class, not the methods that share its name
+    let classes: Vec<Node> = []
+    for n in same { if n.kind != "method" && n.kind != "function" && n.kind != "file" && n.kind != "symbol" && n.kind != "template" { classes.push(n.clone()) } }
+    if !classes.is_empty() && !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) { return classes }
+    if same.is_empty() { other } else { same }
+}
+
+priv fn nothing(symbol: str) -> str { "(no symbol named '$symbol' in the projects you may see; try search, or grep for exact text)" }
+
+priv fn more_note(n: u64) -> str { if n > 3 { "\n\n(+${n - 3} more with this name: pin one as project:Name or Class.method)" } else { "" } }
+
+pub fn explain(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = find(mut c, build, g, only, symbol)?
+    if found.is_empty() { return nothing(symbol) }
+    let out = if found.len() > 1 { "'$symbol' names ${found.len()} symbols; the answer for each:\n\n" } else { "" }
+    for k in 0..std.num.min(found.len(), 3) {
+        let n = found[k].clone()
+        let r = ask(mut c, "SELECT e.source, e.relation, coalesce(e.attrs->>'confidence', ''), coalesce(e.attrs->>'_origin', ''), coalesce(e.attrs->>'_confirmed_by', ''), coalesce(e.attrs->>'source_file', ''), coalesce(e.attrs->>'source_location', ''), o.id, o.label, o.type, o.project, coalesce(o.attrs->>'source_file', '') FROM edges e JOIN nodes o ON o.build_id = e.build_id AND o.id = CASE WHEN e.source = $$2 THEN e.target ELSE e.source END WHERE e.build_id = $$1::bigint AND (e.source = $$2 OR e.target = $$2) AND e.source <> e.target ORDER BY e.seq",
+            [text("$build"), text(n.id)])?
+        let lines: Vec<str> = []
+        for i in 0..r.len() {
+            let o = Node { id: r.s(i, 7), label: r.s(i, 8), kind: r.s(i, 9), project: r.s(i, 10), src: r.s(i, 11) }
+            if !sees_node(g, o) { continue }
+            let t = tag(r.s(i, 2), r.s(i, 3), r.s(i, 4))
+            let at = if r.s(i, 5).is_empty() { "" } else if r.s(i, 6).is_empty() { " ${r.s(i, 5)}" } else { " ${r.s(i, 5)}:${r.s(i, 6)}" }
+            lines.push("  ${if r.s(i, 0) == n.id { "-->" } else { "<--" }} ${o.label} [${r.s(i, 1)}]${if t.is_empty() { "" } else { " $t" }}$at")
+        }
+        if k > 0 { out.push("\n\n") }
+        out.push("Node: ${n.label}\n  ID:        ${n.id}\n  Source:    ${n.src}\n  Type:      ${n.kind}\n  Project:   ${n.project}\n\nAll connections (${lines.len()}):")
+        for l in lines { out.push("\n$l") }
+    }
+    out.push(more_note(found.len()))
+    out
+}
+
+/// Backwards over the edges that carry a dependency, two steps deep by default.
+pub fn affected(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str, depth: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = find(mut c, build, g, only, symbol)?
+    if found.is_empty() { return nothing(symbol) }
+    let out = if found.len() > 1 { "'$symbol' names ${found.len()} symbols; the answer for each:\n\n" } else { "" }
+    for k in 0..std.num.min(found.len(), 3) {
+        let n = found[k].clone()
+        let seen: std.Map<str, bool> = std.Map.new()
+        seen.insert(n.id.clone(), true)
+        let front: Vec<str> = [n.id.clone()]
+        // what a class holds changes with it: its methods are where the walk starts too
+        let inside = ask(mut c, "SELECT o.id, o.project, coalesce(o.attrs->>'source_file', '') FROM edges e JOIN nodes o ON o.build_id = e.build_id AND o.id = e.target WHERE e.build_id = $$1::bigint AND e.source = $$2 AND e.relation IN ('method', 'contains')", [text("$build"), text(n.id)])?
+        for i in 0..inside.len() {
+            let id = inside.s(i, 0)
+            if seen.contains(id) || (!g.all && !g.sees(inside.s(i, 1), inside.s(i, 2))) { continue }
+            seen.insert(id.clone(), true)
+            front.push(id)
+        }
+        let lines: Vec<str> = []
+        for step_ in 0..depth {
+            if front.is_empty() { break }
+            let r = ask(mut c, "SELECT e.relation, o.id, o.label, o.type, o.project, coalesce(o.attrs->>'source_file', ''), coalesce(e.attrs->>'source_location', ''), coalesce(e.attrs->>'confidence', ''), coalesce(e.attrs->>'_origin', ''), coalesce(e.attrs->>'_confirmed_by', '') FROM edges e JOIN nodes o ON o.build_id = e.build_id AND o.id = e.source WHERE e.build_id = $$1::bigint AND e.target = ANY ($$2::text[]) AND e.relation = ANY ($$3::text[]) AND o.type <> 'domain' ORDER BY e.seq",
+                [text("$build"), list(front), text(BACK)])?
+            front = []
+            for i in 0..r.len() {
+                let o = Node { id: r.s(i, 1), label: r.s(i, 2), kind: r.s(i, 3), project: r.s(i, 4), src: r.s(i, 5) }
+                if seen.contains(o.id) || !sees_node(g, o) { continue }
+                seen.insert(o.id.clone(), true)
+                front.push(o.id.clone())
+                let at = if r.s(i, 6).is_empty() { o.src.clone() } else { "${o.src}:${r.s(i, 6)}" }
+                lines.push("- ${o.label} [${r.s(i, 0)}] ${tag(r.s(i, 7), r.s(i, 8), r.s(i, 9))} ${o.project}:$at${if step_ > 0 { "  (step ${step_ + 1})" } else { "" }}")
+            }
+        }
+        if k > 0 { out.push("\n\n") }
+        out.push("Affected by a change of ${n.label} (${n.kind}, ${n.project} ${n.src}), $depth steps back: ${lines.len()}")
+        for l in lines { out.push("\n$l") }
+    }
+    out.push(more_note(found.len()))
+    out
+}
+
+@derive(std.Json)
+pub struct CallSite { at: str, repo: str }
+@derive(std.Json)
+pub struct Contract { project: str, method: str, uri: str, name: Option<str>, action: str, middleware: Vec<str>, defined: Option<str>, callers: Vec<CallSite> }
+
+/// Every route of the projects this caller may see, with the callers it may see.
+pub fn routes_of(mut c: pg.Conn, g: Grantee) -> Vec<Contract> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT row::text FROM index_rows WHERE kind = 'contracts' ORDER BY seq", [])?
+    let out: Vec<Contract> = []
+    for i in 0..r.len() {
+        let .Ok(k) = try std.json.decode<Contract>(r.s(i, 0)) else { continue }
+        if !g.project(k.project) { continue }
+        let from: Vec<CallSite> = []
+        for s in k.callers { if g.project(s.repo) { from.push(s.clone()) } }
+        k.callers = from
+        out.push(k)
+    }
+    out
+}
+
+pub fn contracts(mut c: pg.Conn, g: Grantee, q: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let words: Vec<str> = []
+    for w in std.text.split_whitespace(std.text.lower(q)) { words.push(std.text.trim_matches(w, "/")) }
+    let hits: Vec<Contract> = []
+    for k in move routes_of(mut c, g)? {
+        let hay = "${k.method} ${k.uri} ${k.name ?? ""} ${k.action}"
+        for m in k.middleware { hay.push(" $m") }
+        hay = std.text.lower(hay)
+        let ok = true
+        for w in words { if !hay.contains(w) { ok = false } }
+        if ok { hits.push(k) }
+    }
+    if hits.is_empty() { return "(no route holds all these words)" }
+    hits.sort_by({ a, b => if a.callers.len() != b.callers.len() { b.callers.len().cmp(a.callers.len()) } else { a.uri.cmp(b.uri) } })
+    let out = ""
+    for i in 0..std.num.min(hits.len(), 20) {
+        let k = hits[i]
+        if i > 0 { out.push("\n\n") }
+        out.push("${k.method} /${k.uri}")
+        if !(k.name ?? "").is_empty() { out.push("  [${k.name ?? ""}]") }
+        out.push("  (${k.project})\n  action: ${k.action}  @ ${k.defined ?? ""}")
+        let from: Vec<str> = []
+        for s in k.callers { from.push("${s.repo} ${s.at}") }
+        out.push("\n  callers: ${if from.is_empty() { "none found" } else { std.text.join(from, "; ") }}")
+    }
+    if hits.len() > 20 { out.push("\n\n(+${hits.len() - 20} more: add words to narrow)") }
+    out
+}

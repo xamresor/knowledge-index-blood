@@ -1,0 +1,241 @@
+/// A map of a project that fits a budget: what the rest leans on, the busiest methods, the routes. And its opposite: what
+/// nothing leans on. After `knowledge-index-pg/bin/repomap.py`.
+namespace kib
+
+@derive(Copy)
+pub struct Tie { at: u32, to: u32, rel: u8 }
+
+/// Ties grouped by `at`, in the order they came.
+pub struct Ties { first: Vec<u32>, all: Vec<Tie> }
+
+pub fn group(n: u64, ties: [Tie]) -> Ties {
+    let count: Vec<u32> = Vec.filled(n + 1, 0u32)
+    for t in ties { count[t.at.to_u64()] += 1 }
+    let first: Vec<u32> = []
+    let sum: u32 = 0
+    for i in 0..n + 1 { first.push(sum); sum += count[i] }
+    let next = first.clone()
+    let all: Vec<Tie> = Vec.filled(ties.len(), Tie { at: 0, to: 0, rel: 0 })
+    for t in ties { let k = next[t.at.to_u64()].to_u64(); all[k] = t; next[t.at.to_u64()] += 1 }
+    Ties { first, all }
+}
+
+pub fn Ties.of(t: Ties, i: u64) -> [Tie] { t.all[t.first[i].to_u64()..t.first[i + 1].to_u64()] }
+
+priv const FRAMEWORK: str = " Controller Model Request Resource JsonResource ServiceProvider Command Job Event Listener Mailable Notification Policy Middleware Factory Seeder Migration Exception TestCase Facade "
+
+pub fn frontend(f: str) -> bool {
+    for e in [".ts", ".tsx", ".js", ".jsx", ".vue", ".mjs"] { if f.ends_with(e) { return true } }
+    false
+}
+
+/// (what leans on a place, what a class holds): both by place.
+pub fn leaning(x: Graph, seen: [bool]) -> (Ties, Ties) {
+    let back: Vec<Tie> = []
+    let owner: Vec<u32> = Vec.filled(x.nodes.len(), 0u32)
+    for e in x.edges {
+        if !seen[e.s.to_u64()] || !seen[e.t.to_u64()] { continue }
+        if depends(e.rel) { let (a, b) = x.orient(e); back.push(Tie { at: b.to_u32(), to: a.to_u32(), rel: e.rel }) }
+        else if e.rel == CONTAINS || e.rel == METHOD {
+            let s = e.s
+            let t = e.t
+            // a file contains its class: not a member
+            if x.nodes[s.to_u64()].kind == "file" || x.nodes[t.to_u64()].kind == "file" { continue }
+            if is_container(x.nodes[t.to_u64()].kind) && !is_container(x.nodes[s.to_u64()].kind) { s = e.t; t = e.s }
+            if is_container(x.nodes[s.to_u64()].kind) { owner[t.to_u64()] = s + 1 }
+        }
+    }
+    let held: Vec<Tie> = []
+    for i in 0..owner.len() { if owner[i] > 0 { held.push(Tie { at: owner[i] - 1, to: i.to_u32(), rel: CONTAINS }) } }
+    (group(x.nodes.len(), back), group(x.nodes.len(), held))
+}
+
+@derive(Copy)
+priv struct Ranked { at: u64, n: u64 }
+
+/// The distinct places that lean on `parts`, the parts themselves left out. `mark` is scratch: a stamp per place.
+priv fn leaners(back: Ties, parts: [u64], mut mark: Vec<u32>, mut stamp: u32) -> u64 {
+    stamp += 1
+    for p in parts { mark[p] = stamp }
+    let n: u64 = 0
+    for p in parts { for t in back.of(p) { if mark[t.to.to_u64()] != stamp { mark[t.to.to_u64()] = stamp; n += 1 } } }
+    n
+}
+
+pub fn repo_map(x: Graph, seen: [bool], routes_: [Contract], budget: u64) -> str {
+    let (back, held) = leaning(x, seen)
+    let served: std.Map<str, u64> = std.Map.new()
+    for r in routes_ {
+        let cls = class_of(r.action)
+        if !cls.is_empty() { let k = "${r.project}:$cls"; let n = (served.get_cloned(k) ?? 0) + 1; served.insert(k, n) }
+    }
+    let present: Vec<str> = []
+    let by_project: std.Map<str, Vec<u64>> = std.Map.new()
+    for i in 0..x.nodes.len() { if seen[i] && !x.nodes[i].project.is_empty() { by_project.push_entry(x.nodes[i].project.clone(), i) } }
+    for (p, all) in by_project.entries() {
+        // names of tables and packages stand in the graph without a file: that is no project
+        let real = false
+        for i in all { if x.nodes[i].src != 0 && (x.nodes[i].kind == "file" || is_symbol(x.nodes[i].kind)) { real = true; break } }
+        if real { present.push(p.clone()) }
+    }
+    present.sort()
+    if present.is_empty() { return "(nothing to map for these projects)" }
+    let share = std.num.max(400, budget * 4 / present.len())
+    let mark: Vec<u32> = Vec.filled(x.nodes.len(), 0u32)
+    let stamp: u32 = 0
+    let out = ""
+    for project in present {
+        let mine = by_project.get_cloned(project) ?? []
+        let files: u64 = 0
+        let symbols: u64 = 0
+        let domains: std.Map<str, u64> = std.Map.new()
+        let in_file: std.Map<u32, Vec<u64>> = std.Map.new()
+        for i in mine {
+            let n = x.nodes[i]
+            if n.kind == "file" { files += 1 }
+            if is_symbol(n.kind) { symbols += 1 }
+            if !n.domain.is_empty() { domains.insert(n.domain.clone(), (domains.get_cloned(n.domain) ?? 0) + 1) }
+            if n.src != 0 { in_file.push_entry(n.src, i) }
+        }
+        let part = "## $project: $files files, $symbols symbols"
+        let names: Vec<(str, u64)> = []
+        for (d, k) in domains.entries() { names.push((d.clone(), k.clone())) }
+        names.sort_by({ a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } })
+        for i in 0..std.num.min(names.len(), 12) { part.push("${if i == 0 { "\ndomains: " } else { ", " }}${last_of(names[i].0, ":")} ${names[i].1}") }
+        let ranked: Vec<Ranked> = []
+        for i in mine {
+            let n = x.nodes[i]
+            if n.src == 0 || FRAMEWORK.contains(" ${n.label} ") { continue }
+            if !is_container(n.kind) && !(n.kind == "file" && frontend(x.src(i))) { continue }
+            let k = leaners(back, parts_of(x, held, in_file, i), mut mark, mut stamp)
+            if k > 0 { ranked.push(Ranked { at: i, n: k }) }
+        }
+        ranked.sort_by({ a, b => if a.n != b.n { b.n.cmp(a.n) } else { x.nodes[a.at].label.cmp(x.nodes[b.at].label) } })
+        if !ranked.is_empty() { part.push("\nmost depended on:") }
+        for k in 0..ranked.len() {
+            let i = ranked[k].at
+            let busy: Vec<Ranked> = []
+            for m in parts_of(x, held, in_file, i) {
+                if m == i { continue }
+                let one: Vec<u64> = [m]
+                let n = leaners(back, one, mut mark, mut stamp)
+                if n > 0 { busy.push(Ranked { at: m, n }) }
+            }
+            busy.sort_by({ a, b => if a.n != b.n { b.n.cmp(a.n) } else { a.at.cmp(b.at) } })
+            let line = "\n- ${x.nodes[i].label} (${x.src(i)}) — ${ranked[k].n} dependents"
+            if served.get_cloned("$project:${x.nodes[i].label}") is .Some(r) { line.push("; serves $r routes") }
+            for j in 0..std.num.min(busy.len(), 4) { line.push("${if j == 0 { "; " } else { ", " }}${std.text.trim_matches(x.nodes[busy[j].at].label, ".")} ${busy[j].n}") }
+            if part.len() + line.len() > share { part.push("\n… (+${ranked.len() - k} more: raise 'budget')"); break }
+            part.push(line)
+        }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(part)
+    }
+    out
+}
+
+/// A class and its methods; a frontend file and everything written in it.
+priv fn parts_of(x: Graph, held: Ties, in_file: std.Map<u32, Vec<u64>>, i: u64) -> Vec<u64> {
+    if x.nodes[i].kind == "file" { return in_file.get_cloned(x.nodes[i].src) ?? [] }
+    let out: Vec<u64> = [i]
+    for t in held.of(i) { out.push(t.to.to_u64()) }
+    out
+}
+
+/// `App\Http\Controllers\OrderController@store` -> `OrderController`.
+pub fn class_of(action: str) -> str {
+    let end = match (try action.find("@")) { .Ok(at) => at, .Err(_) => action.len() }
+    let head = action[0..end].clone()
+    last_of(head, "\\")
+}
+
+pub fn last_of(s: str, mark: str) -> str { match (try s.rfind(mark)) { .Ok(at) => s[at + mark.len()..s.len()].clone(), .Err(_) => s.clone() } }
+
+// ------------------------------------------------------------------------------------------------ unused
+
+/// Laravel finds these by convention: nothing points at them and they are alive.
+priv const WIRED: str = " Console Commands Jobs Listeners Observers Policies Providers Middleware Filament Mail Notifications Events Controllers Requests Resources Rules Casts Exceptions database migrations seeders factories routes config test tests Livewire "
+
+priv fn wired(f: str) -> bool {
+    for p in f.split("/") { if !p.is_empty() && WIRED.contains(" $p ") { return true } }
+    "/$f".contains("/Http/Kernel") || "/$f/".contains("/View/Components/")
+}
+
+/// Pages of Next, Nuxt and the like, package entries, settings, type files.
+priv fn entry(f: str) -> bool {
+    let p = "/$f"
+    if p.contains("/pages/") || p.contains("/app/") || p.contains("/routes/") || p.contains("/sitemap.") || f.contains(".config.") || f.ends_with(".d.ts") { return true }
+    for n in ["index.js", "index.ts", "index.jsx", "index.tsx", "main.js", "main.ts", "main.jsx", "main.tsx"] { if last_of(f, "/") == n { return true } }
+    false
+}
+
+pub struct Lone { project: str, file: str, names: Vec<str> }
+
+priv fn name_of(label: str) -> str {
+    let s = last_of(label, "/")
+    for e in [".php", ".tsx", ".ts", ".jsx", ".js", ".vue", ".mjs"] { if s.ends_with(e) { s = s[0..s.len() - e.len()].clone(); break } }
+    std.text.trim_matches(s, ".()")
+}
+
+/// `seen`: everything the caller may see, for a use from another project counts; `wanted`: the projects asked for.
+pub fn suspects(x: Graph, seen: [bool], wanted: [str]) -> Vec<Lone> {
+    let used: std.Map<str, bool> = std.Map.new()
+    for e in x.edges {
+        if !depends(e.rel) || !seen[e.s.to_u64()] || !seen[e.t.to_u64()] { continue }
+        let (a, b) = x.orient(e)
+        if x.nodes[a].src != x.nodes[b].src { used.insert("${x.nodes[b].project}:${x.src(b)}", true) }
+    }
+    let at: std.Map<str, u64> = std.Map.new()
+    let found: Vec<Lone> = []
+    for i in 0..x.nodes.len() {
+        let n = x.nodes[i]
+        if !seen[i] || n.src == 0 || (wanted.len() > 0 && !has(wanted, n.project)) { continue }
+        let f = x.src(i).to_owned()
+        if !is_container(n.kind) && !(n.kind == "file" && frontend(f)) { continue }
+        let key = "${n.project}:$f"
+        if used.contains(key) || wired(f) || (frontend(f) && entry(f)) { continue }
+        let k = match at.get_cloned(key) { .Some(k) => k, .None => { at.insert(key, found.len()); found.push(Lone { project: n.project.clone(), file: f, names: [] }); found.len() - 1 } }
+        if !has(found[k].names, n.label) { found[k].names.push(n.label.clone()) }
+    }
+    found
+}
+
+/// Those of them no other file names.
+pub fn unused(mut c: pg.Conn, g: Grantee, found: [Lone]) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if found.len() == 0 { return "(nothing unused found)" }
+    // the graph misses `new X(...)` in a list, `X::class` in a relation, a name in a registry: look for the names as words
+    let holders: std.Map<str, Vec<u64>> = std.Map.new()
+    for k in 0..found.len() { for l in found[k].names { let w = name_of(l); if w.char_count() >= 4 { holders.push_entry(w, k) } } }
+    let words: Vec<str> = []
+    for (w, _) in holders.entries() { let safe = ""; for ch in w.chars() { if !std.text.is_alphanumeric(ch) && ch != '_' { safe.push("\\") }; std.text.push_char(mut safe, ch) }; words.push(safe) }
+    let alive: Vec<bool> = Vec.filled(found.len(), false)
+    if !words.is_empty() {
+        let r = ask(mut c, "SELECT DISTINCT f.project, f.path, m.w[1] FROM code_files f CROSS JOIN LATERAL regexp_matches(f.content, $$1, 'g') AS m(w) WHERE f.path ~ '\\.(php|tsx?|jsx?|vue|mjs)$$'", [text("\\m(${std.text.join(words, "|")})\\M")])?
+        for i in 0..r.len() {
+            let project = r.s(i, 0)
+            let path = r.s(i, 1)
+            if !g.sees(project, path) { continue }
+            let all = holders.get_cloned(r.s(i, 2)) ?? []
+            // a name two projects share: a use in one keeps its own file alive, not the other's
+            let own: Vec<u64> = []
+            for k in all { if found[k].project == project { own.push(k) } }
+            if own.is_empty() { own = all }
+            for k in own { if !(found[k].project == project && found[k].file == path) { alive[k] = true } }
+        }
+    }
+    let rows: Vec<str> = []
+    for k in 0..found.len() {
+        if alive[k] { continue }
+        let names = found[k].names.clone()
+        names.sort()
+        let few: Vec<str> = []
+        for i in 0..std.num.min(names.len(), 4) { few.push(names[i].clone()) }
+        rows.push("- ${found[k].project}:${found[k].file}  (${std.text.join(few, ", ")}${if names.len() > 4 { " …" } else { "" }})")
+    }
+    if rows.is_empty() { return "(nothing unused found)" }
+    rows.sort()
+    let out = "Possibly unused (${rows.len()}): nothing in the graph depends on these files and their names appear in no other indexed file. Code loaded by a computed name, config outside the indexed folders or a framework convention can still be alive: check before deleting."
+    for i in 0..std.num.min(rows.len(), 60) { out.push("\n${rows[i]}") }
+    if rows.len() > 60 { out.push("\n… +${rows.len() - 60} more") }
+    out
+}

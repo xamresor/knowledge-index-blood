@@ -1,0 +1,206 @@
+/// Who may see what. One index serves every token; a limited token never reaches the hidden part: the list
+/// of documents, files and symbols it may see is made first, and the search runs over that list only.
+namespace kib
+
+@derive(std.Json)
+priv struct RuleFile { project: str, file: str }
+
+@derive(std.Json)
+priv struct TokenRow {
+    name: str
+    /// SHA-256 of the token in hex; the token itself is not kept.
+    sha256: str
+    /// `["*"]` = everything. Otherwise only these projects; a new project stays hidden until it is named.
+    projects: Vec<str>
+    /// For one project: a file with `+ path` and `- path` lines, the first that fits decides.
+    rules: Vec<RuleFile> = []
+    /// May it put files into the inbox?
+    write: bool = false
+    /// May it open the admin pages?
+    admin: bool = false
+}
+
+@derive(std.Json)
+priv struct AccessFile { tokens: Vec<TokenRow> }
+
+pub struct Rule { allow: bool, rooted: bool, pattern: str }
+
+pub struct Grantee {
+    name: str
+    sha256: str
+    all: bool
+    projects: Vec<str>
+    rules: Vec<(str, Vec<Rule>)>
+    write: bool = false
+    admin: bool = false
+}
+
+/// The index writes some paths another way (`_index.md` is `index.md` there), so paths and rules are compared
+/// by letters and digits alone. Two names that differ only in signs fall under the same rule.
+priv fn bare(path: str) -> str {
+    let out = ""
+    for c in std.text.lower(path).chars() {
+        if std.text.is_alphanumeric(c) || c == 47 || c == 42 { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// Lines of an rsync filter: `- /projects/home-*`, `+ /blog/***`, `- *`.
+pub fn read_rules(text: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        if !(line.starts_with("+ ") || line.starts_with("- ")) { continue }
+        let p = line[2..line.len()].trim()
+        let cut = if p.starts_with("/") { p[1..p.len()].clone() } else { p.clone() }
+        let tail = if cut.ends_with("/") { "${cut}***" } else { cut }
+        out.push(Rule { allow: line.starts_with("+"), rooted: p.starts_with("/"), pattern: bare(tail) })
+    }
+    out
+}
+
+/// `*` stays inside one folder, `**` and `***` go through folders.
+priv fn glob(p: [u8], pi: u64, s: [u8], si: u64) -> bool {
+    let a = pi
+    let b = si
+    while a < p.len() {
+        if p[a] == '*' {
+            let deep = a + 1 < p.len() && p[a + 1] == '*'
+            let next = a
+            while next < p.len() && p[next] == '*' { next += 1 }
+            let k = b
+            loop {
+                if glob(p, next, s, k) { return true }
+                if k >= s.len() || (!deep && s[k] == '/') { return false }
+                k += 1
+            }
+        }
+        if b >= s.len() || p[a] != s[b] { return false }
+        a += 1
+        b += 1
+    }
+    b == s.len()
+}
+
+priv fn fits(r: Rule, path: str) -> bool {
+    if r.rooted { return glob(r.pattern, 0, path, 0) }
+    // a rule without a leading slash is about a name in any folder
+    for part in path.split("/") { if glob(r.pattern, 0, part, 0) { return true } }
+    glob(r.pattern, 0, path, 0)
+}
+
+/// No rule fits: hidden.
+pub fn allowed_by(rules: [Rule], path: str) -> bool {
+    let p = bare(path)
+    for r in rules { if fits(r, p) { return r.allow } }
+    false
+}
+
+pub fn Grantee.project(g: Grantee, name: str) -> bool { g.all || g.projects.contains(name) }
+
+/// May this grantee see the file `path` of `project`?
+pub fn Grantee.sees(g: Grantee, project: str, path: str) -> bool {
+    if g.all { return true }
+    if !g.projects.contains(project) { return false }
+    for (name, rules) in g.rules { if name == project { return allowed_by(rules, path) } }
+    true
+}
+
+pub fn read_access(path: str) -> Vec<Grantee> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let file = std.json.decode<AccessFile>(std.sys.Fs.read(path)?.to_str()?)?
+    let out: Vec<Grantee> = []
+    for t in file.tokens {
+        let rules: Vec<(str, Vec<Rule>)> = []
+        for r in t.rules { rules.push((r.project.clone(), read_rules(std.sys.Fs.read(r.file)?.to_str()?))) }
+        out.push(Grantee { name: t.name.clone(), sha256: std.text.lower(t.sha256), all: t.projects.contains("*"), projects: t.projects.clone(), rules, write: t.write, admin: t.admin })
+    }
+    out
+}
+
+/// The place of the grantee a bearer token belongs to. Every row is compared, in constant time.
+pub fn who(list: [Grantee], header: str) -> Option<u64> {
+    if !header.starts_with("Bearer ") { return .None }
+    let given = std.enc.hex_str(std.crypto.sha256(header[7..header.len()].trim()))
+    let hit: Option<u64> = .None
+    for i in 0..list.len() { if std.crypto.ct_eq(list[i].sha256, given) { hit = .Some(i) } }
+    hit
+}
+
+/// Everybody who may come in: the owner's file, read at the start, and the keys made on the admin page, read again when
+/// their file changes, so a key that is switched off there stops at once, in every process.
+pub struct People { fixed: Vec<Grantee>, folder: str, stamp: str, ring: office.Ring, shut: bool }
+
+pub fn People.new(move fixed: Vec<Grantee>, folder: str) -> People { People { fixed, folder: folder.clone(), stamp: "", ring: office.Ring {}, shut: false } }
+
+/// A list that cannot be read lets nobody in: it is not known who was switched off.
+pub fn People.refresh(mut p: People) needs { std.sys.Fs, Log } {
+    if p.folder.is_empty() { return }
+    let now = office.ring_stamp(p.folder)
+    if now == p.stamp { return }
+    p.stamp = now
+    match (try { office.read_ring(p.folder)? } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => { p.shut = true; Log.line(.Error, "keys.json cannot be read, nobody is let in until it can"); return } }) {
+        r => { p.ring = r; p.shut = false }
+    }
+}
+
+priv fn grantee_of(k: office.Key) -> Grantee {
+    Grantee { name: k.name.clone(), sha256: k.sha256.clone(), all: k.projects.contains("*"), projects: k.projects.clone(), rules: [], write: k.write, admin: k.admin }
+}
+
+/// Whose token this is, if it works today.
+pub fn People.find(mut p: People, header: str) -> Option<Grantee> needs { std.sys.Fs, std.sys.Clock, Log } {
+    p.refresh()
+    if p.shut || !header.starts_with("Bearer ") { return .None }
+    if who(p.fixed, header) is .Some(i) { return if has(p.ring.blocked, p.fixed[i].name) { .None } else { .Some(p.fixed[i].clone()) } }
+    let .Some(i) = office.find_key(p.ring.keys, header[7..header.len()].trim()) else { return .None }
+    if !p.ring.keys[i].works(office.now_text()[0..10]) { return .None }
+    .Some(grantee_of(p.ring.keys[i]))
+}
+
+/// Does somebody with this name still open the admin pages? Asked for every page, so a session ends with its key.
+pub fn People.is_admin(mut p: People, name: str) -> bool needs { std.sys.Fs, std.sys.Clock, Log } {
+    p.refresh()
+    if p.shut { return false }
+    for g in p.fixed { if g.name == name { return g.admin && !has(p.ring.blocked, name) } }
+    for k in p.ring.keys { if k.name == name { return k.admin && k.works(office.now_text()[0..10]) } }
+    false
+}
+
+priv const WIKI: str = "- .git/\n- _index.md\n- /projects/leads/\n- /projects/home-*\n- /projects/*security*\n+ /projects/***\n+ /blog/***\n- *\n"
+
+test "the first rule that fits decides, and nothing fits means hidden" {
+    let r = read_rules(WIKI)
+    assert allowed_by(r, "projects/shop.md")
+    assert allowed_by(r, "projects/web/stem-cell.md")
+    assert allowed_by(r, "blog/a/article.md")
+    assert !allowed_by(r, "projects/home-network.md")
+    assert !allowed_by(r, "projects/leads/client.md")
+    assert !allowed_by(r, "projects/leads/deep/er.md")
+    assert !allowed_by(r, "projects/some-security-note.md")
+    assert !allowed_by(r, "people/someone.md")
+    assert !allowed_by(r, "log.md")
+}
+
+test "the index writes _index.md as index.md: the rule holds for both" {
+    let r = read_rules(WIKI)
+    assert !allowed_by(r, "projects/index.md")
+    assert !allowed_by(r, "projects/web/_index.md")
+    assert !allowed_by(r, "projects/Home_Network.md")
+}
+
+test "a project that is not named is hidden" {
+    let g = Grantee { name: "x", sha256: "", all: false, projects: ["wiki", "shop"], rules: [("wiki", read_rules(WIKI))] }
+    assert g.sees("shop", "any/file.md")
+    assert g.sees("wiki", "blog/a.md")
+    assert !g.sees("wiki", "people/a.md")
+    assert !g.sees("private", "blog/a.md")
+}
+
+test "only the right token is let in" {
+    let hash = std.enc.hex_str(std.crypto.sha256("secret"))
+    let list: Vec<Grantee> = [Grantee { name: "a", sha256: hash, all: true, projects: [], rules: [] }]
+    assert who(list, "Bearer secret") is .Some(0)
+    assert who(list, "Bearer secre") is .None
+    assert who(list, "secret") is .None
+    assert who(list, "") is .None
+}

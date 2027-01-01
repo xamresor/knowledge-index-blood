@@ -1,0 +1,187 @@
+/// What keeps one crash from being everybody's. Blood stops the whole process on a trap and nothing in the process can
+/// catch it, so the work is done by child processes ("desks") and the front only speaks MCP and hands questions over.
+/// A question lost in a crash is asked once more at the reserve desk, one at a time: if it breaks that one too, it was
+/// this question, and its asker is told. The others who lost theirs get answers there.
+namespace kib
+
+/// The answer of a desk, as it travels to the front.
+@derive(std.Json)
+pub struct Answer { bad: bool, text: str, trail: Vec<Step> = [], about: str = "" }
+
+/// A call made inside another one (`batch`, `run_code`), for the journal.
+@derive(std.Json)
+pub struct Step { tool: str, about: str, ok: bool }
+
+/// Desks `0..n` and the reserve, which is the last: how many questions each holds, how it ended the last time; and the
+/// number of the last question, which ties the log lines of the front and of a desk together.
+pub struct Floor { first: u64, busy: Vec<u64>, last: Vec<str>, ends: Vec<u64>, count: u64 }
+
+priv enum Lost {
+    /// Nobody listened: the question was not delivered.
+    Away,
+    /// It was delivered and the connection ended without an answer.
+    Broke(str),
+    Slow,
+}
+
+pub fn Floor.new(first: u64, n: u64) -> Floor {
+    let f = Floor { first, busy: [], last: [], ends: [], count: 0 }
+    for _ in 0..n + 1 { f.busy.push(0); f.last.push(""); f.ends.push(0) }
+    f
+}
+
+/// The desk with the fewest questions, the reserve and those already tried left out.
+pub fn Floor.pick(f: Floor, tried: [u64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..f.busy.len() - 1 {
+        let was = false
+        for t in tried { if t == i { was = true } }
+        if was { continue }
+        if best is .Some(b) && f.busy[b] <= f.busy[i] { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// What the asker reads. `full`: the whole error, only for a server in debug mode and a token that sees everything.
+pub fn sorry(kind: str, detail: str, full: bool) -> str {
+    let plain = match kind {
+        "crash" => "Something broke on the server while it worked on this question, twice in a row, so there is no answer. Nothing was changed. Other questions work; ask this one in another way, or tell the owner of the server: the time and the tool are in its log."
+        "write" => "Something broke on the server while it was saving, and it is not known whether the file was saved. Look with inbox_list before you send it again."
+        "slow" => "The server did not finish this question in time. Ask for less, or try again later."
+        "database" => "The database could not answer just now. Try again in a minute."
+        _ => "The server is starting again. Try again in a few seconds."
+    }
+    if full && !detail.is_empty() { "$plain\n\n[debug] $detail" } else { plain }
+}
+
+/// The last lines a process wrote before it ended, without the addresses of a stack.
+pub fn last_words(err: str) -> str {
+    let keep: Vec<str> = []
+    for l in std.text.lines(err) {
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") || t == "backtrace:" { continue }
+        keep.push(t.clone())
+    }
+    let from = if keep.len() > 4 { keep.len() - 4 } else { 0 }
+    let out = ""
+    for i in from..keep.len() { if i > from { out.push(" | ") }; out.push(keep[i]) }
+    short(out, 600)
+}
+
+/// Keeps one desk running for as long as the front lives.
+pub fn keep_desk(floor: std.sync.Shared<std.sync.Mutex<Floor>>, at: u64) needs { std.sys.Process, std.sys.Clock, Log } {
+    let first = std.sync.Shared.with_mutex(floor) { mut f => f.first }
+    let quick: i64 = 0
+    while true {
+        let from = std.sys.Clock.now()
+        let how = match (try std.sys.Process.self_path()) {
+            .Err(_) => "the program cannot find itself"
+            .Ok(me) => {
+                let cmd = std.sys.Command { args: ["desk", "${first + at}", "${std.sys.Process.pid()}", "$at"], stdout: .Inherit, stderr: .Capture, ..std.sys.command(me) }
+                match (try std.sys.Process.run_status(cmd)) {
+                    .Ok(r) => "${r.status}: ${last_words(r.stderr)}"
+                    .Err(e) => "could not start: ${e.kind}"
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(floor) { mut f => { f.last[at] = how.clone(); f.ends[at] += 1 } }
+        Log.line(.Error, "desk-$at stopped, started again: $how")
+        // one that ends at once is not started in a hot loop
+        quick = if std.sys.Clock.now() - from < 1_000_000_000 { std.num.min(quick + 1, 6) } else { 0 }
+        if quick > 1 { std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 * quick * quick }) }
+    }
+}
+
+/// All desks from `at` on, each with a thread that waits for its end.
+pub fn keep_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, at: u64, n: u64) needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, Log } {
+    if at + 1 >= n { keep_desk(floor, at); return }
+    scope {
+        let one = fork { keep_desk(floor, at) }
+        keep_desks(floor, at + 1, n)
+        one.join_ok()
+    }
+}
+
+priv fn hand(port: u64, token: str, tool: str, raw: str, no: u64) -> Result<Answer, Lost> needs { http.Client } {
+    let wait = http.ClientTimeout { connect_ms: 2_000, headers_ms: 170_000, total_ms: 180_000, idle_ms: 170_000 }
+    let got = try {
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/call").with_text_body(raw).with_header("Authorization", token)?.with_header("X-Tool", tool)?.with_header("X-Ask", "$no")?
+        http.Client.execute(req.with_timeout(wait).with_max_response_bytes(64_000_000))?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Ok(Answer { bad: true, text: "the call cannot be read" })
+        http.ClientError.Request { kind, .. } => return .Err(match kind { .Connect { .. } => Lost.Away, .Timeout { .. } => Lost.Slow, k => Lost.Broke("$k") })
+        http.ClientError.Response { kind, .. } => return .Err(Lost.Broke("$kind"))
+    }
+    match (try got.json<Answer>()) { .Ok(t) => .Ok(t), .Err(_) => .Err(Lost.Broke("status ${got.status}")) }
+}
+
+/// Asks the free desks, then, when the question was lost in a crash, the reserve.
+pub fn ask_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.sync.Shared<std.sync.Mutex<u64>>, who_: str, token: str, tool: str, raw: str, no: u64, full: bool) -> Answer
+    needs { http.Client, std.sys.Clock, Log }
+{
+    let first = std.sync.Shared.with_mutex(floor) { mut f => f.first }
+    let until = std.sys.Clock.now() + 5_000_000_000
+    let tried: Vec<u64> = []
+    let broke = ""
+    loop {
+        let got = std.sync.Shared.with_mutex(floor) { mut f => { let p = f.pick(tried); if p is .Some(i) { f.busy[i] += 1 }; p } }
+        let .Some(i) = got else {
+            // all are starting again: nothing was delivered, so wait for them
+            if std.sys.Clock.now() > until { Log.line(.Error, "#$no $who_ $tool: no desk listens"); return Answer { bad: true, text: sorry("start", "no desk listens", full) } }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }); tried = []; continue
+        }
+        let r = hand(first + i, token, tool, raw, no)
+        std.sync.Shared.with_mutex(floor) { mut f => f.busy[i] -= 1 }
+        match r {
+            .Ok(t) => return t
+            .Err(.Away) => tried.push(i)
+            .Err(.Slow) => { Log.line(.Error, "#$no $who_ $tool took longer than 180 s at desk-$i"); return Answer { bad: true, text: sorry("slow", "desk $i, 180 s", full) } }
+            .Err(.Broke(d)) => { broke = "desk-$i: $d, ${ended(floor, i)}"; break }
+        }
+    }
+    Log.line(.Warn, "#$no $who_ $tool lost in a crash, $broke")
+    // a file may have been written before the crash: that is not done twice unasked
+    if tool == "inbox_put" { return Answer { bad: true, text: sorry("write", broke, full) } }
+    std.sync.Shared.with_mutex(reserve) { mut port => {
+        let limit = std.sys.Clock.now() + 5_000_000_000
+        let out = Answer { bad: true, text: "" }
+        loop {
+            match hand(port, token, tool, raw, no) {
+                .Ok(t) => { Log.line(.Warn, "#$no $who_ $tool answered by the reserve, the asker saw nothing of it"); out = t; break }
+                .Err(.Away) => {
+                    if std.sys.Clock.now() > limit { Log.line(.Error, "#$no $who_ $tool: the reserve does not listen"); out.text = sorry("start", broke, full); break }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                }
+                .Err(.Slow) => { Log.line(.Error, "#$no $who_ $tool took longer than 180 s at the reserve"); out.text = sorry("slow", "$broke; the reserve: 180 s", full); break }
+                .Err(.Broke(d)) => {
+                    let again = "the reserve: $d, ${ended(floor, port - first)}"
+                    Log.line(.Error, "#$no $who_ $tool broke two processes, the asker was told: $broke; $again")
+                    out.text = sorry("crash", "$tool; $broke; $again", full); break
+                }
+            }
+        }
+        out
+    } }
+}
+
+/// How the desk ended; its keeper learns of it a moment after the connection breaks.
+priv fn ended(floor: std.sync.Shared<std.sync.Mutex<Floor>>, at: u64) -> str needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 60_000_000 })
+    std.sync.Shared.with_mutex(floor) { mut f => f.last[at].clone() }
+}
+
+test "the desk with the fewest questions, never the reserve" {
+    let f = Floor.new(8902, 3)
+    assert f.busy.len() == 4
+    f.busy = [2, 1, 1, 0]
+    assert f.pick([]) == .Some(1)
+    assert f.pick([1]) == .Some(2)
+    assert f.pick([0, 1, 2]) is .None
+}
+
+test "the whole error only in debug mode" {
+    assert !sorry("crash", "integer_overflow", false).contains("overflow")
+    assert sorry("crash", "integer_overflow", true).contains("[debug] integer_overflow")
+    assert last_words("x\n\nblood trap: integer_overflow\n  #1 0x5d\n  #2 0x5e\n") == "x | blood trap: integer_overflow"
+}

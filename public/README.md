@@ -1,0 +1,124 @@
+# Knowledge Index in Blood, 0.4.0 alpha
+
+The Knowledge Index server rewritten in [Blood](https://github.com/anomalyco/blood). It runs next to the Knowledge Index
+you already have, reads the same index and changes nothing in it. Your usual server stays on its own port.
+
+What it does, what it lacks and the measurements: https://knowledge-index.sereda.lv/blood
+
+## You need
+
+- Linux on x86-64 with Docker Compose
+- a running Knowledge Index 0.23 or newer with a finished build: https://knowledge-index.sereda.lv/getting-started
+
+## Start
+
+In the folder that holds `compose.postgres.yml` and `.env`:
+
+```
+curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.4.0-linux-x64.tar.gz
+tar xzf ki-blood-0.4.0-linux-x64.tar.gz
+sh ki-blood/setup.sh
+```
+
+The script makes a database user that can only read, adds its password to `.env`, makes a key and starts two containers:
+the server and the sandbox for `run_code`. It prints the key once. The port is 8901, on this machine only. Another port:
+`KI_BLOOD_PORT=8902` in `.env`.
+
+Exact search (`grep`) and reading need the text of the code and the documents in the database. Those are two free add-ons of
+the build:
+
+```
+docker compose -f compose.postgres.yml exec ki ki addon on code-grep
+docker compose -f compose.postgres.yml exec ki ki addon on docs-text
+docker compose -f compose.postgres.yml exec ki ki build
+```
+
+The script reminds you if one is off. Until then the server says so instead of answering "no matches". `co_change` and
+`co_change_gaps` need the add-on `co-change`.
+
+## Admin pages and journal
+
+http://127.0.0.1:8901/admin opens with the admin key that the script printed. There you see how many questions were asked, by
+whom, how fast they were answered and how many failed. You make a key for a colleague, choose the projects it sees and the day it
+ends, and switch it off. That works at once, without a restart. The admin key itself reads nothing from the index.
+
+The journal keeps each question: time, name of the key, tool, project or file, milliseconds, how it ended. It also keeps
+sign-ins, refused keys and every change of a key. The words of a question are not kept unless you set
+`KI_BLOOD_JOURNAL_WORDS=true`; tell your people if you do. A name of a file or a symbol that was asked for is kept, and a failed call
+keeps the start of its error. Lines older than 90 days are removed (`KI_BLOOD_JOURNAL_DAYS`). You can save it as CSV.
+
+Each line holds the hash of the line before it, so a line changed or taken out by hand is seen by "Check that nothing was
+changed". Somebody who can write to the volume and recounts every hash after it is not caught: for that, save the CSV elsewhere.
+
+Lost the admin key? `docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml exec blood kib admin-key NAME` makes another.
+To open the pages from other machines, put a proxy with https in front of the port.
+
+## Sign-in with the company account
+
+Single sign-on (OpenID Connect) opens the admin pages. It is off until you set it up. Agents still use keys.
+
+1. At your provider (Google, Microsoft Entra, Okta, Keycloak) make a web client. Its redirect address is
+   `<your address>/admin/sso/callback`.
+2. Put this into `.env` and start the server again:
+
+```
+KI_BLOOD_PUBLIC_URL=https://ki.firm.com
+KI_BLOOD_SSO_ISSUER=https://accounts.google.com
+KI_BLOOD_SSO_CLIENT_ID=...
+KI_BLOOD_SSO_CLIENT_SECRET=...
+KI_BLOOD_SSO_EMAIL_DOMAINS=firm.com
+KI_BLOOD_SSO_ADMINS=anna@firm.com, group:ki admins
+```
+
+- The provider never calls this server. Your browser goes there and back, and the server itself asks the provider for a token.
+  So a server inside an office network works, if it can reach the provider.
+- Providers send people back to https addresses only, and to http on `localhost`. An address like `http://192.168.0.5:8901` will not do.
+- `KI_BLOOD_LOCAL_LOGIN=off` takes the key away as a way in. `KI_BLOOD_SSO=off` takes the company account away and keeps its settings.
+  Shut out? Change the line in `.env` and start the server again.
+- Microsoft Entra does not say that a mail address is confirmed: set `KI_BLOOD_SSO_TRUST_EMAIL=on` if only your admins can change addresses.
+- Groups come from the claim `groups`; for Keycloak roles set `KI_BLOOD_SSO_GROUPS_CLAIM=realm_access.roles`.
+- The provider is asked at the sign-in only. A person who loses the account stays in until they sign out, for 12 hours at most, or an hour without a click.
+
+## Keys in a file
+
+Keys made on the admin pages need none of this. `ki-blood/access/access.json` holds one line per key: a name, the SHA-256 of the key and the projects it may see.
+`["*"]` is everything. Anything not named stays hidden.
+
+```
+{"tokens": [
+  {"name": "me", "sha256": "...", "projects": ["*"]},
+  {"name": "contractor", "sha256": "...", "projects": ["shop-web"]}
+]}
+```
+
+The hash of a key: `printf %s "the key" | sha256sum`. Then `docker restart` the blood container.
+
+## Settings, in `.env`
+
+`KI_BLOOD_PORT` (8901), `KI_BLOOD_DESKS` (2 processes), `KI_BLOOD_WORKERS` (6 questions each), `KI_BLOOD_LOG` (info),
+`KI_BLOOD_DEBUG` (false), `KI_BLOOD_JOURNAL_DAYS` (90), `KI_BLOOD_JOURNAL_WORDS` (false). Keep processes x questions + 1 below 20, the connection limit of the database user.
+
+## Known gaps
+
+Saving files with `inbox_put` is off here. Also missing: `context` and `docs` of `grep`, `detail` and `budget` of `search`,
+`provenance`, aliases, single sign-on for agents, limits on reading code, add-ons.
+
+It may crash. It starts again by itself and writes why: `docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml logs blood`.
+
+## Tell me what broke
+
+https://knowledge-index.sereda.lv/feedback. The question you asked and the lines of the log around it help the most.
+
+## Remove
+
+```
+docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml rm -sfv blood blood-sandbox
+docker compose -f compose.postgres.yml exec db psql -U ki -d ki -c "DROP OWNED BY ki_reader; DROP ROLE ki_reader"
+docker volume ls -q | grep ki-blood-state | xargs docker volume rm   # the journal and the keys
+rm -r ki-blood
+```
+
+## Terms
+
+Free to download, run and pass on unchanged, at work too. It is a test version and comes without any warranty. The source is not
+published yet. Parts by others: `NOTICES.md`.

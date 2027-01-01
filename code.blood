@@ -1,0 +1,451 @@
+/// The code half of a search: symbols ranked by the words of their names and folders, by the names the best
+/// documents use, and by their links to other good matches. After `knowledge-index-pg/bin/code_search.py`.
+namespace kib
+
+pub struct Sym { id: str, project: str, label: str, kind: str, src: str, line: u64, names: Vec<str>, folders: Vec<str> }
+
+/// Made once for a published graph and kept in memory.
+pub struct CodeIndex { build: i64, rows: Vec<Sym>, by_word: std.Map<str, Vec<u64>>, by_label: std.Map<str, Vec<u64>>, by_id: std.Map<str, u64> }
+
+pub fn CodeIndex.empty() -> CodeIndex { CodeIndex { build: -1, rows: [], by_word: std.Map.new(), by_label: std.Map.new(), by_id: std.Map.new() } }
+
+priv const NEAR: str = "{calls,indirect_call,http_request,references,eloquent,sql,fk,inherits,implements,uses,references_constant}"
+priv const COMMON: str = " a an and are as at be by can do does for from get gets got has have how i if in into is it its of on or so that the their them then there these this those to up via was what when where which who whom why will with within without you your we our out all any each every some me my show find tell list walk through everything happens happen work works flow code system app application user users "
+
+/// 0 other, 1 capital, 2 small letter, 3 digit.
+priv fn shape(c: std.text.Char) -> u8 {
+    if !std.text.is_alphanumeric(c) { return 0 }
+    if c >= 48 && c <= 57 { return 3 }
+    if std.text.lower_char(c) != c { 1 } else { 2 }
+}
+
+priv fn light_stem(w: str) -> str {
+    if w.len() > 5 && w.ends_with("ies") { return "${w[0..w.len() - 3]}y" }
+    let s = if w.len() > 4 && w.ends_with("s") && !w.ends_with("ss") { w[0..w.len() - 1].clone() } else { w.clone() }
+    if s.len() > 6 && s.ends_with("ing") { return s[0..s.len() - 3].clone() }
+    if s.len() > 5 && s.ends_with("ed") { return s[0..s.len() - 2].clone() }
+    s
+}
+
+priv fn add_word(mut out: Vec<str>, w: str) {
+    if w.len() < 2 || w.byte(0) <= 57 { return }
+    let s = light_stem(fold(w))
+    if !out.contains(s) { out.push(s) }
+}
+
+/// `createUser_v2/HTTPServer` -> create, user, http, server.
+pub fn name_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() { chars.push(c) }
+    let cur = ""
+    let was: u8 = 0
+    for i in 0..chars.len() {
+        let k = shape(chars[i])
+        let next: u8 = if i + 1 < chars.len() { shape(chars[i + 1]) } else { 0 }
+        let edge = k == 0 || (k != was && !(was == 1 && k == 2)) || (was == 1 && k == 1 && next == 2)
+        if edge && !cur.is_empty() { add_word(mut out, cur); cur = "" }
+        if k > 0 { std.text.push_char(mut cur, chars[i]) }
+        was = k
+    }
+    if !cur.is_empty() { add_word(mut out, cur) }
+    out
+}
+
+/// A label as a document writes it: no dot before it, no brackets, no file ending, small letters.
+pub fn plain_label(label: str) -> str {
+    let x = std.text.trim_matches(label.trim(), ".")
+    if x.ends_with("()") { x = x[0..x.len() - 2].clone() }
+    for e in [".php", ".vue", ".ts", ".tsx", ".js", ".jsx", ".kt", ".java", ".py"] {
+        if x.ends_with(e) { x = x[0..x.len() - e.len()].clone(); break }
+    }
+    x
+}
+
+priv fn folder(path: str) -> str { let at = path.rfind("/") ?? 0; path[0..at].clone() }
+
+pub fn index_code(mut c: pg.Conn, build: i64) -> CodeIndex needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT id, project, label, type, attrs->>'source_file', attrs->>'source_location' FROM nodes WHERE build_id = $$1::bigint AND type NOT IN ('domain', 'doc', 'rationale', 'symbol') AND coalesce(attrs->>'source_file', '') <> '' ORDER BY seq", [text("$build")])?
+    let x = CodeIndex { build, rows: Vec.with_capacity(r.len()), by_word: std.Map.new(), by_label: std.Map.new(), by_id: std.Map.new() }
+    for i in 0..r.len() {
+        let label = r.s(i, 2)
+        let src = r.s(i, 4)
+        let names = name_words(plain_label(label))
+        let folders: Vec<str> = []
+        for w in name_words(folder(src)) { if !names.contains(w) { folders.push(w.clone()) } }
+        for w in names { x.by_word.push_entry(w.clone(), i) }
+        for w in folders { x.by_word.push_entry(w.clone(), i) }
+        x.by_label.push_entry(fold(plain_label(label)), i)
+        x.by_id.insert(r.s(i, 0), i)
+        let at = r.s(i, 5)
+        let line = if at.starts_with("L") { (pg.decode_i64(at[1..at.len()]) ?? 0).to_u64() } else { 0 }
+        x.rows.push(Sym { id: r.s(i, 0), project: r.s(i, 1), label, kind: r.s(i, 3), src, line, names, folders })
+    }
+    x
+}
+
+priv fn kind_weight(k: str) -> f64 {
+    match k {
+        "class" | "controller" | "service" | "model" | "command" | "job" | "event" | "listener" | "notification" => 1.15
+        "request" | "enum" | "repository" | "policy" | "function" => 1.1
+        "resource" | "interface" => 1.05
+        "db_table" => 0.9
+        "file" => 0.5
+        _ => 1.0
+    }
+}
+
+priv fn logic_weight(k: str) -> f64 {
+    match k {
+        "controller" | "service" => 1.3
+        "job" | "command" | "listener" => 1.2
+        "model" => 0.7
+        "request" | "resource" => 0.6
+        "enum" => 0.5
+        _ => 1.0
+    }
+}
+
+priv fn is_function(k: str) -> bool { k == "method" || k == "function" }
+
+pub fn code_words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in name_words(q) { if w.char_count() > 2 && !COMMON.contains(" $w ") && !is_stop(w) { out.push(w.clone()) } }
+    out
+}
+
+priv fn word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// `FooBar`, whole: a capital, small letters, then another capital.
+priv fn is_camel(w: [u8]) -> bool {
+    if w.len() < 3 || !std.text.is_ascii_upper(w[0]) { return false }
+    let i: u64 = 1
+    while i < w.len() && (std.text.is_ascii_lower(w[i]) || std.text.is_ascii_digit(w[i])) { i += 1 }
+    if i == 1 || i >= w.len() || !std.text.is_ascii_upper(w[i]) { return false }
+    for c in w { if c == '_' { return false } }
+    true
+}
+
+/// `foo_bar`, whole: small letters and digits in parts joined by single `_`.
+priv fn is_snake(w: [u8]) -> bool {
+    if w.is_empty() || !std.text.is_ascii_lower(w[0]) || w[w.len() - 1] == '_' { return false }
+    let under = false
+    for i in 0..w.len() {
+        if w[i] == '_' { if w[i - 1] == '_' { return false }; under = true }
+        else if !std.text.is_ascii_lower(w[i]) && !std.text.is_ascii_digit(w[i]) { return false }
+    }
+    under
+}
+
+/// The names a document writes for code: `CamelCase`, `snake_case`, `file.ts`, and the method of `Class::method`.
+priv fn doc_names(body: str) -> std.Map<str, u64> {
+    let out = std.Map.new<str, u64>()
+    let b: Vec<u8> = []
+    for c in body.chars() { b.push(if c < 128 { c.to_u8() } else if std.text.is_alphanumeric(c) { 'a' } else { ' ' }) }
+    let i: u64 = 0
+    while i < b.len() {
+        if !word_byte(b[i]) { i += 1; continue }
+        let from = i
+        while i < b.len() && word_byte(b[i]) { i += 1 }
+        let end = i
+        if !is_camel(b[from..i]) && !is_snake(b[from..i]) {
+            if !std.text.is_ascii_alpha(b[from]) { continue }
+            // a file name may hold dashes: `sereda-header.js`
+            let k = i
+            while k < b.len() && (word_byte(b[k]) || b[k] == '-') { k += 1 }
+            end = 0
+            if k < b.len() && b[k] == '.' {
+                for e in ["php", "vue", "ts", "js", "kt"] {
+                    let stop = k + 1 + e.len()
+                    if stop <= b.len() && std.bytes.eq(b[k + 1..stop], e) && (stop == b.len() || !word_byte(b[stop])) { end = k; i = stop; break }
+                }
+            }
+            if end == 0 { continue }
+        }
+        note_name(mut out, b[from..end])
+        if i + 2 < b.len() && b[i] == ':' && b[i + 1] == ':' && word_byte(b[i + 2]) {
+            let m = i + 2
+            i = m
+            while i < b.len() && word_byte(b[i]) { i += 1 }
+            note_name(mut out, b[m..i])
+        }
+    }
+    out
+}
+
+priv fn note_name(mut out: std.Map<str, u64>, w: [u8]) {
+    let name = std.text.lower(std.text.from_utf8_slice(w) ?? "")
+    out.insert(name.clone(), (out.get_cloned(name) ?? 0) + 1)
+}
+
+pub struct Scored { at: u64, score: f64 }
+
+priv fn by_score(mut v: Vec<Scored>) {
+    v.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.at.cmp(b.at) } })
+}
+
+priv fn rank_code(x: CodeIndex, seen: [bool], words: [str], docs: [str]) -> Vec<Scored> {
+    let n = x.rows.len()
+    let base: Vec<f64> = Vec.filled(n, 0.0)
+    let hits: Vec<u64> = Vec.filled(n, 0)
+    let all = std.num.max(n, 1).to_f64()
+    for w in words {
+        let per: Vec<f64> = Vec.filled(n, 0.0)
+        let touched: Vec<u64> = []
+        for v in x.by_word.keys_view() {
+            let same = v == w
+            if !same && !(w.len() > 4 && v.len() > 4 && (v.starts_with(w) || w.starts_with(v))) { continue }
+            let .Some(ix) = x.by_word.get_view(v) else { continue }
+            let idf = std.f64.ln(1.0 + all / ix.len().to_f64()) * (if same { 1.0 } else { 0.7 })
+            for i in ix {
+                if !seen[i] { continue }
+                let s = idf * (if x.rows[i].names.contains(v) { 1.0 } else { 0.45 })
+                if per[i] == 0.0 { touched.push(i) }
+                if s > per[i] { per[i] = s }
+            }
+        }
+        for i in touched { base[i] += per[i]; hits[i] += 1 }
+    }
+    let top: f64 = 0.0
+    for i in 0..n {
+        if hits[i] == 0 { continue }
+        let k = hits[i].to_f64()
+        let extra = std.f64.max(0.0, x.rows[i].names.len().to_f64() - k)
+        base[i] = base[i] * (1.0 + 0.5 * (k - 1.0)) * kind_weight(x.rows[i].kind) / (1.0 + 0.08 * extra)
+        top = std.f64.max(top, base[i])
+    }
+    let named = std.Map.new<u64, f64>()
+    let most: f64 = 0.0
+    for d in 0..docs.len() {
+        for (name, count) in doc_names(docs[d]).entries() {
+            let .Some(ix) = x.by_label.get_view(name) else { continue }
+            for i in ix {
+                if !seen[i] { continue }
+                let v = (named.get_cloned(i) ?? 0.0) + std.num.min(count, 3).to_f64() / (1.0 + d.to_f64())
+                named.insert(i, v)
+                most = std.f64.max(most, v)
+            }
+        }
+    }
+    let lead = if top > 0.0 { top } else { 1.0 }
+    for (i, v) in named.entries() { base[i] += 0.6 * lead * v / most * kind_weight(x.rows[i].kind) }
+    let out: Vec<Scored> = []
+    for i in 0..n { if base[i] > 0.0 { out.push(Scored { at: i, score: base[i] }) } }
+    by_score(mut out)
+    out
+}
+
+priv fn ids_of(x: CodeIndex, list_: [Scored], most: u64) -> pg.Param {
+    let ids: Vec<str> = []
+    for s in list_ { if ids.len() < most { ids.push(x.rows[s.at].id.clone()) } }
+    list(ids)
+}
+
+/// The source of the function that starts at `line`: to the bracket that closes it, at most `most` lines.
+pub fn body_at(rows: [str], line: u64, most: u64) -> (Vec<str>, u64) {
+    let depth: i64 = 0
+    let paren: i64 = 0
+    let open = false
+    let block = false
+    let quote: u8 = 0
+    let n = line - 1
+    while n < rows.len() && n < line + 2000 {
+        let t: [u8] = rows[n]
+        let i: u64 = 0
+        let done = false
+        while i < t.len() {
+            let c = t[i]
+            let next: u8 = if i + 1 < t.len() { t[i + 1] } else { 0 }
+            if block { if c == '*' && next == '/' { block = false; i += 1 } }
+            else if quote != 0 { if c == '\\' { i += 1 } else if c == quote { quote = 0 } }
+            else if c == '/' && next == '*' { block = true; i += 1 }
+            else if (c == '/' && next == '/') || (c == '#' && next != '[') { break }
+            else if c == '\'' || c == '"' || c == '`' { quote = c }
+            else if !open && c == '(' { paren += 1 }
+            else if !open && c == ')' { paren -= 1 }
+            else if !open && paren > 0 { }
+            else if c == '{' { depth += 1; open = true }
+            else if c == '}' { depth -= 1; if open && depth == 0 { done = true; break } }
+            else if c == ';' && !open && depth == 0 { done = true; break }
+            i += 1
+        }
+        if quote != '`' { quote = 0 }
+        if done {
+            let out: Vec<str> = []
+            for k in line - 1..std.num.min(n + 1, line - 1 + most) { out.push(rows[k].clone()) }
+            return (out, n + 1)
+        }
+        n += 1
+    }
+    ([], 0)
+}
+
+pub fn file_lines(mut c: pg.Conn, project: str, path: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT content FROM code_files WHERE project = $$1 AND path = $$2", [text(project), text(path)])?
+    if r.len() == 0 { [] } else { std.text.lines(r.s(0, 0)) }
+}
+
+priv fn place(s: Sym) -> str { if s.line > 0 { "${s.project}:${s.src}:${s.line}" } else { "${s.project}:${s.src}" } }
+
+/// `docs`: the texts of the best documents for the question, best first. `bodies`: how many functions to print.
+pub fn search_code(mut c: pg.Conn, x: CodeIndex, g: Grantee, only: [str], q: str, docs: [str], bodies: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let words = code_words(q)
+    let seen: Vec<bool> = Vec.filled(x.rows.len(), false)
+    let mine: Vec<bool> = Vec.filled(x.rows.len(), false)
+    for i in 0..x.rows.len() {
+        mine[i] = g.sees(x.rows[i].project, x.rows[i].src)
+        seen[i] = mine[i] && (only.len() == 0 || has(only, x.rows[i].project))
+    }
+    let ranked = rank_code(x, seen, words, docs)
+    if ranked.is_empty() { return "(no symbol matches these words: try other words, or grep for exact text)" }
+    let build = text("${x.build}")
+    // a symbol linked to other good matches is a better answer than a lone name
+    let pool = std.num.min(ranked.len(), 60)
+    let links = std.Map.new<str, Vec<str>>()
+    let ids = ids_of(x, ranked, pool)
+    let r = ask(mut c, "SELECT source, target FROM edges WHERE build_id = $$1::bigint AND relation = ANY (($$2::text[]) || '{contains,method}'::text[]) AND source = ANY ($$3::text[]) AND target = ANY ($$3::text[])", [build.clone(), text(NEAR), ids])?
+    for i in 0..r.len() {
+        let a = r.s(i, 0)
+        let b = r.s(i, 1)
+        if a == b { continue }
+        let ab = links.ensure_default(a.clone())
+        if !links.values_view()[ab].contains(b) { links.push_entry(a.clone(), b.clone()) }
+        let ba = links.ensure_default(b.clone())
+        if !links.values_view()[ba].contains(a) { links.push_entry(b, a) }
+    }
+    let head: Vec<Scored> = []
+    for i in 0..ranked.len() {
+        let s = ranked[i]
+        let k: u64 = if i < pool { match links.get_view(x.rows[s.at].id) { .Some(v) => std.num.min(v.len(), 4), .None => 0 } } else { 0 }
+        head.push(Scored { at: s.at, score: s.score * (1.0 + 0.25 * k.to_f64()) })
+    }
+    let strong: Vec<Scored> = []
+    for i in 0..pool { strong.push(Scored { at: head[i].at, score: head[i].score }) }
+    by_score(mut strong)
+    for i in pool..head.len() { strong.push(Scored { at: head[i].at, score: head[i].score }) }
+
+    let hits: Vec<Scored> = []
+    let files = std.Map.new<str, u64>()
+    for s in strong {
+        let key = "${x.rows[s.at].project}:${x.rows[s.at].src}"
+        let k = files.get_cloned(key) ?? 0
+        if k > 1 || (k > 0 && x.rows[s.at].kind == "file") { continue }
+        files.insert(key, k + 1)
+        hits.push(Scored { at: s.at, score: s.score })
+        if hits.len() == 10 { break }
+    }
+    let out = "Best matches for: "
+    for i in 0..words.len() { if i > 0 { out.push(" ") }; out.push(words[i]) }
+    for h in hits {
+        let s = x.rows[h.at]
+        out.push("\n- ${s.label} (${s.kind}, ${s.project}) ${place(s)}")
+        if s.line > 0 {
+            let rows = file_lines(mut c, s.project, s.src)?
+            if s.line <= rows.len() { out.push("\n    | ${short(rows[s.line - 1].trim(), 160)}") }
+        }
+    }
+    if bodies > 0 { out.push(functions(mut c, x, mine, strong, hits, std.num.min(bodies, 5))?) }
+    let three = ids_of(x, hits, 3)
+    let e = ask(mut c, "SELECT source, target, relation FROM edges WHERE build_id = $$1::bigint AND relation = ANY ($$2::text[]) AND (source = ANY ($$3::text[]) OR target = ANY ($$3::text[])) ORDER BY seq", [build, text(NEAR), three])?
+    for k in 0..std.num.min(hits.len(), 3) {
+        let me = x.rows[hits[k].at].id.clone()
+        let shown: u64 = 0
+        for i in 0..e.len() {
+            let a = e.s(i, 0)
+            let b = e.s(i, 1)
+            if a == b || (a != me && b != me) || shown == 5 { continue }
+            let .Some(o) = x.by_id.get_cloned(if a == me { b.clone() } else { a.clone() }) else { continue }
+            if !mine[o] { continue }
+            if shown == 0 { out.push("\n\nConnections of ${x.rows[hits[k].at].label}:") }
+            shown += 1
+            out.push("\n  ${if a == me { "->" } else { "<-" }} ${e.s(i, 2)} ${x.rows[o].label} (${x.rows[o].kind}) ${place(x.rows[o])}")
+        }
+    }
+    out
+}
+
+priv const DULL: str = " construct middleware rule authorize cast to_array message attribute boot register booted table get_table tag via type "
+
+/// The functions most worth reading: those whose name fits, those of the best classes, and those that use several
+/// of the best matches at once.
+priv fn functions(mut c: pg.Conn, x: CodeIndex, mine: [bool], ranked: [Scored], hits: [Scored], want: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let build = text("${x.build}")
+    let score = std.Map.new<u64, f64>()
+    for i in 0..std.num.min(ranked.len(), 180) { score.insert(ranked[i].at, ranked[i].score) }
+    let value = std.Map.new<u64, f64>()
+    let owner = std.Map.new<u64, u64>()
+    let top = std.Map.new<u64, f64>()
+    let classes: Vec<Scored> = []
+    for h in hits {
+        top.insert(h.at, h.score)
+        let k = x.rows[h.at].kind.clone()
+        if !is_function(k) && k != "file" && k != "template" && k != "db_table" && classes.len() < 5 { classes.push(Scored { at: h.at, score: h.score }) }
+    }
+    let m = ask(mut c, "SELECT source, target FROM edges WHERE build_id = $$1::bigint AND relation = 'method' AND source = ANY ($$2::text[])", [build.clone(), ids_of(x, classes, 5)])?
+    for i in 0..m.len() {
+        let .Some(s) = x.by_id.get_cloned(m.s(i, 0)) else { continue }
+        let .Some(t) = x.by_id.get_cloned(m.s(i, 1)) else { continue }
+        if !mine[t] { continue }
+        owner.insert(t, s)
+        value.insert(t, (top.get_cloned(s) ?? 0.0) * 0.6 * logic_weight(x.rows[s].kind) + (score.get_cloned(t) ?? 0.0))
+    }
+    for (i, v) in score.entries() { if is_function(x.rows[i].kind) { value.insert(i, std.f64.max(value.get_cloned(i) ?? 0.0, v)) } }
+    let u = ask(mut c, "SELECT DISTINCT source, target FROM edges WHERE build_id = $$1::bigint AND relation = ANY ('{calls,references,indirect_call,uses,references_constant}') AND target = ANY ($$2::text[])", [build.clone(), ids_of(x, hits, 10)])?
+    let uses = std.Map.new<u64, Vec<u64>>()
+    for i in 0..u.len() {
+        let .Some(s) = x.by_id.get_cloned(u.s(i, 0)) else { continue }
+        let .Some(t) = x.by_id.get_cloned(u.s(i, 1)) else { continue }
+        if mine[s] && is_function(x.rows[s].kind) && !top.contains(s) { uses.push_entry(s, t) }
+    }
+    for (s, ts) in uses.entries() {
+        let sum: f64 = 0.0
+        for t in ts { sum += top.get_cloned(t) ?? 0.0 }
+        value.insert(s, (value.get_cloned(s) ?? 0.0) + 0.4 * sum * (1.0 + 0.5 * (ts.len().to_f64() - 1.0)))
+    }
+    let order: Vec<Scored> = []
+    for (i, v) in value.entries() { order.push(Scored { at: i, score: v }) }
+    by_score(mut order)
+    let out = ""
+    let taken: Vec<u64> = []
+    let shown: u64 = 0
+    let tried: u64 = 0
+    for o in order {
+        if shown == want || tried == want * 2 { break }
+        let s = x.rows[o.at]
+        let name = ""
+        for w in s.names { if !name.is_empty() { name.push("_") }; name.push(w) }
+        if DULL.contains(" $name ") { continue }
+        let cls = owner.get_cloned(o.at)
+        if cls is .Some(k) { if taken.contains(k) && !score.contains(o.at) { continue }; taken.push(k) }
+        tried += 1
+        if s.line == 0 { continue }
+        let (code_, last) = body_at(file_lines(mut c, s.project, s.src)?, s.line, 40)
+        if code_.len() < 3 { continue }
+        shown += 1
+        if out.is_empty() { out.push("\n\nSource of the best matching functions:") }
+        let who_ = match cls { .Some(k) => "${x.rows[k].label}${if s.label.starts_with(".") { "" } else { "." }}${s.label}", .None => s.label.clone() }
+        out.push("\n\n$who_  ${place(s)}-$last\n```")
+        for l in code_ { out.push("\n$l") }
+        if last + 1 > s.line + code_.len() { out.push("\n... (${last + 1 - s.line - code_.len()} more lines)") }
+        out.push("\n```")
+    }
+    out
+}
+
+test "names are split at capitals, digits and signs" {
+    assert name_words("createUser_v2/HTTPServer") == ["create", "user", "http", "server"]
+    assert name_words("PostgresTextArray") == ["postgre", "text", "array"]
+}
+
+test "a body ends at its closing bracket" {
+    let rows: Vec<str> = ["fn a(o = {}) {", "  s = \"}\" // }", "  if x { y }", "}", "after"]
+    let (code_, last) = body_at(rows, 1, 40)
+    assert last == 4
+    assert code_.len() == 4
+}
+
+test "the names a document writes for code" {
+    let n = doc_names("See FooBar::run, `snake_case_x`, the sereda-header.js file, HTTP and Plain; page.tsx")
+    for w in ["foobar", "run", "snake_case_x", "sereda-header"] { assert n.contains(w) }
+    assert n.len() == 4
+}

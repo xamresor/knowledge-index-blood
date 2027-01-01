@@ -1,0 +1,327 @@
+/// The ways the code really goes from one place to another, with the HTTP routes they cross. After
+/// `knowledge-index-pg/bin/routes.py`: a call is cheap, an import dearer, a busy class dearest, so a way reads like a story
+/// and not like a shortcut through a class everybody touches.
+namespace kib
+
+priv fn cost(rel: u8) -> f64 {
+    match rel_name(rel) {
+        "http_request" | "calls" | "method" | "contains" => 1.0
+        "indirect_call" => 1.2
+        "eloquent" | "fk" | "sql" | "defines_table" => 1.5
+        "references" | "imports" | "imports_from" | "re_exports" | "dynamic_import" | "uses" | "embeds" => 2.0
+        "references_constant" | "case_of" => 2.5
+        "uses_config" | "inherits" | "implements" | "mixes_in" | "extends" => 3.0
+        _ => 0.0
+    }
+}
+
+priv const HUB: f64 = 0.6
+priv const NO_SOURCE: f64 = 6.0
+priv const MERGED: f64 = 12.0
+priv const AGAIN: f64 = 3.0
+
+@derive(Copy)
+priv struct Hop { to: u32, edge: u32, pair: u32 }
+
+/// The caller's part of the graph as a road map: for each pair of places the cheapest link between them.
+priv struct Roads { hops: Vec<Hop>, first: Vec<u32>, price: Vec<f64> }
+
+priv fn roads(x: Graph, seen: [bool]) -> Roads {
+    let n = x.nodes.len()
+    // a symbol that several files "contain" is two things with one name: a step through it is a jump
+    let holders: Vec<u32> = Vec.filled(n, 0u32)
+    for e in x.edges { if e.rel == CONTAINS && seen[e.s.to_u64()] && seen[e.t.to_u64()] { holders[e.t.to_u64()] += 1 } }
+    let degree: Vec<u32> = Vec.filled(n, 0u32)
+    let pair_of: std.Map<u64, u32> = std.Map.new()
+    let edge: Vec<u32> = []
+    let price: Vec<f64> = []
+    for i in 0..x.edges.len() {
+        let e = x.edges[i]
+        let s = e.s.to_u64()
+        let t = e.t.to_u64()
+        let p = cost(e.rel)
+        if p == 0.0 || !seen[s] || !seen[t] { continue }
+        degree[s] += 1
+        degree[t] += 1
+        if e.rel == CONTAINS && holders[t] > 1 { p = MERGED }
+        let key = std.num.min(s, t) * 4_294_967_296 + std.num.max(s, t)
+        if pair_of.get_cloned(key) is .Some(k) {
+            let at = k.to_u64()
+            if p < price[at] { price[at] = p; edge[at] = i.to_u32() }
+        } else {
+            pair_of.insert(key, edge.len().to_u32())
+            edge.push(i.to_u32())
+            price.push(p)
+        }
+    }
+    let own: Vec<f64> = []
+    for i in 0..n { own.push(HUB * std.f64.log2(1.0 + degree[i].to_f64()) + (if x.nodes[i].src == 0 { NO_SOURCE } else { 0.0 })) }
+    let count: Vec<u32> = Vec.filled(n + 1, 0u32)
+    for k in 0..edge.len() {
+        let e = x.edges[edge[k].to_u64()]
+        // half of each end: a way pays for every place it passes once
+        price[k] += (own[e.s.to_u64()] + own[e.t.to_u64()]) / 2.0
+        count[e.s.to_u64()] += 1
+        count[e.t.to_u64()] += 1
+    }
+    let first: Vec<u32> = []
+    let sum: u32 = 0
+    for i in 0..n + 1 { first.push(sum); sum += count[i] }
+    let next = first.clone()
+    let hops: Vec<Hop> = Vec.filled(sum.to_u64(), Hop { to: 0, edge: 0, pair: 0 })
+    for k in 0..edge.len() {
+        let e = x.edges[edge[k].to_u64()]
+        let a = next[e.s.to_u64()].to_u64()
+        hops[a] = Hop { to: e.t, edge: edge[k], pair: k.to_u32() }
+        next[e.s.to_u64()] += 1
+        let b = next[e.t.to_u64()].to_u64()
+        hops[b] = Hop { to: e.s, edge: edge[k], pair: k.to_u32() }
+        next[e.t.to_u64()] += 1
+    }
+    Roads { hops, first, price }
+}
+
+priv fn Roads.near(r: Roads, i: u64) -> u64 { (r.first[i + 1] - r.first[i]).to_u64() }
+
+/// A heap of (distance, place), the smallest on top.
+@derive(Copy)
+priv struct Spot2 { far: f64, at: u32 }
+priv fn heap_push(mut h: Vec<Spot2>, x: Spot2) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up].far <= h[i].far { break }
+        let t = h[up]
+        h[up] = h[i]
+        h[i] = t
+        i = up
+    }
+}
+priv fn heap_pop(mut h: Vec<Spot2>) -> Option<Spot2> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h.pop() ?? top
+    if h.is_empty() { return .Some(top) }
+    h[0] = last
+    let i: u64 = 0
+    loop {
+        let l = 2 * i + 1
+        if l >= h.len() { break }
+        let m = if l + 1 < h.len() && h[l + 1].far < h[l].far { l + 1 } else { l }
+        if h[i].far <= h[m].far { break }
+        let t = h[m]
+        h[m] = h[i]
+        h[i] = t
+        i = m
+    }
+    .Some(top)
+}
+
+/// The cheapest way as hops from `s`, empty = none.
+priv fn cheapest(r: Roads, n: u64, s: u64, t: u64, dearer: std.Map<u32, f64>) -> Vec<Hop> {
+    let far: Vec<f64> = Vec.filled(n, -1.0)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let came: Vec<Hop> = Vec.filled(n, Hop { to: 0, edge: 0, pair: 0 })
+    let heap: Vec<Spot2> = [Spot2 { far: 0.0, at: s.to_u32() }]
+    far[s] = 0.0
+    while heap_pop(mut heap) is .Some(top) {
+        let i = top.at.to_u64()
+        if done[i] { continue }
+        done[i] = true
+        if i == t { break }
+        for k in r.first[i].to_u64()..r.first[i + 1].to_u64() {
+            let h = r.hops[k]
+            let j = h.to.to_u64()
+            if done[j] { continue }
+            let d = top.far + r.price[h.pair.to_u64()] * (dearer.get_cloned(h.pair) ?? 1.0)
+            if far[j] < 0.0 || d < far[j] {
+                far[j] = d
+                came[j] = Hop { to: i.to_u32(), edge: h.edge, pair: h.pair }
+                heap_push(mut heap, Spot2 { far: d, at: h.to })
+            }
+        }
+    }
+    let back: Vec<Hop> = []
+    if !done[t] { return back }
+    let i = t
+    while i != s { let h = came[i]; back.push(Hop { to: i.to_u32(), edge: h.edge, pair: h.pair }); i = h.to.to_u64() }
+    let out: Vec<Hop> = []
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k]) }
+    out
+}
+
+priv fn kind_rank(k: str) -> u64 {
+    match k { "model" | "controller" => 0, "class" | "service" => 1, "code" => 2, "method" => 3, "file" => 4, _ => 5 }
+}
+
+priv fn no_ending(s: str) -> str {
+    for e in [".php", ".vue", ".tsx", ".ts", ".js"] { if s.ends_with(e) { return s[0..s.len() - e.len()].clone() } }
+    s.clone()
+}
+
+priv fn letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 128 }
+
+/// Is `w` in `s` as a word of its own?
+priv fn whole_word(s: str, w: str) -> bool {
+    let b: [u8] = s
+    let p: [u8] = w
+    if p.is_empty() { return true }
+    let i: u64 = 0
+    while i + p.len() <= b.len() {
+        if std.bytes.eq(b[i..i + p.len()], p) {
+            let before = i > 0 && letter(b[i - 1])
+            let after = i + p.len() < b.len() && letter(b[i + p.len()])
+            if before != letter(p[0]) && after != letter(p[p.len() - 1]) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `api:Customer` -> the project and the name; the project only when there is one with that name.
+priv fn pinned(x: Graph, seen: [bool], term: str) -> (str, str) {
+    let t = term.trim()
+    if t.contains("::") && (try t.find(":")) == (try t.find("::")) { return ("", t) }
+    if (try t.find(":")) is .Ok(at) {
+        let p = t[0..at].clone()
+        for i in 0..x.nodes.len() { if seen[i] && x.nodes[i].project == p { return (p, t[at + 1..t.len()].trim()) } }
+    }
+    ("", t)
+}
+
+@derive(Copy)
+priv struct Match { at: u64, exact: u64, rank: u64, degree: u64, size: u64 }
+
+/// The places a name can mean, the likeliest first: the name as typed, a class before a file, the better connected.
+priv fn matches(x: Graph, r: Roads, seen: [bool], term: str) -> Vec<u64> {
+    let (project, name) = pinned(x, seen, term)
+    let low = std.text.lower(name)
+    let hits: Vec<Match> = []
+    let mine: Vec<u64> = []
+    for i in 0..x.nodes.len() {
+        let n = x.nodes[i]
+        if !seen[i] || r.near(i) == 0 || (!project.is_empty() && n.project != project) { continue }
+        if n.id == name { return [i] }
+        mine.push(i)
+        let label = std.text.lower(n.label)
+        if !label.contains(low) { continue }
+        let plain = std.text.trim_matches(std.text.trim_matches(label, "()"), ".")
+        let exact: u64 = if name == no_ending(n.label) { 0 } else if low == plain || low == no_ending(plain) { 1 } else if whole_word(plain, low) { 2 } else { 3 }
+        hits.push(Match { at: i, exact, rank: kind_rank(n.kind), degree: r.near(i), size: plain.char_count() })
+    }
+    hits.sort_by({ a, b => if a.exact != b.exact { a.exact.cmp(b.exact) } else if a.rank != b.rank { a.rank.cmp(b.rank) } else if a.degree != b.degree { b.degree.cmp(a.degree) } else if a.size != b.size { a.size.cmp(b.size) } else { a.at.cmp(b.at) } })
+    let out: Vec<u64> = []
+    if hits.is_empty() || hits[0].exact > 1 {
+        // no place carries the name: `OrderService::create` is the method of a class
+        let dotted = name.replace("::", ".").replace("@", ".")
+        if dotted.ends_with("()") { dotted = dotted[0..dotted.len() - 2].clone() }
+        if (try dotted.rfind(".")) is .Ok(at) {
+            let member = dotted[at + 1..dotted.len()].clone()
+            let owner = dotted[0..at].clone()
+            if (try owner.rfind("\\")) is .Ok(k) { owner = owner[k + 1..owner.len()].clone() }
+            let found: Vec<Match> = []
+            for i in mine {
+                if !is_class(x.nodes[i].kind) || x.nodes[i].label != owner { continue }
+                for k in r.first[i].to_u64()..r.first[i + 1].to_u64() {
+                    let j = r.hops[k].to.to_u64()
+                    let rel = x.edges[r.hops[k].edge.to_u64()].rel
+                    if is_class(x.nodes[j].kind) || std.text.trim_matches(x.nodes[j].label, ".").replace("()", "") != member { continue }
+                    if rel == METHOD || rel == CONTAINS || x.nodes[j].src == x.nodes[i].src { found.push(Match { at: j, exact: 0, rank: 0, degree: r.near(j), size: 0 }) }
+                }
+            }
+            found.sort_by({ a, b => b.degree.cmp(a.degree) })
+            for m in found { if !out.contains(m.at) && out.len() < 6 { out.push(m.at) } }
+            if !out.is_empty() { return out }
+        }
+    }
+    for k in 0..std.num.min(hits.len(), 6) { out.push(hits[k].at) }
+    out
+}
+
+priv fn told_node(x: Graph, i: u64) -> str {
+    let n = x.nodes[i]
+    "${n.label}  [${n.kind} ${n.project}${if n.src == 0 { "" } else { " ${x.place(i)}" }}]"
+}
+
+priv fn served(x: Graph, way: [Hop]) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in way {
+        let e = x.edges[h.edge.to_u64()]
+        if e.rel != HTTP || e.http == 0 { continue }
+        let t = x.nodes[e.t.to_u64()]
+        let line = "${x.calls[e.http.to_u64()]} -> ${t.label} (${t.project})"
+        if out.is_empty() || out[out.len() - 1] != line { out.push(line) }
+    }
+    out
+}
+
+pub fn ways(x: Graph, g: Grantee, only: [str], from: str, to: str, most: u64) -> str {
+    let seen = x.seen(g, only)
+    let r = roads(x, seen)
+    let a = matches(x, r, seen, from)
+    let b = matches(x, r, seen, to)
+    if a.is_empty() || b.is_empty() { return "(nothing you may see is named '${if a.is_empty() { from } else { to }}'; use a class, file or method name, and pin a project as api:Customer)" }
+    let s = a[0]
+    let t = b[0]
+    let out = "From: ${told_node(x, s)}\nTo:   ${told_node(x, t)}"
+    for k in 0..2 {
+        let all = if k == 0 { a.clone() } else { b.clone() }
+        let more: Vec<str> = []
+        for i in 1..std.num.min(all.len(), 4) { more.push("${x.nodes[all[i]].project}:${x.nodes[all[i]].label}") }
+        if !more.is_empty() { out.push("\n  (other matches for ${if k == 0 { "from" } else { "to" }}: ${std.text.join(more, "; ")})") }
+    }
+    if s == t { out.push("\n\nBoth names are the same place."); return out }
+    let found: Vec<Vec<Hop>> = []
+    let told_routes: Vec<str> = []
+    let dearer: std.Map<u32, f64> = std.Map.new()
+    for _ in 0..most * 3 {
+        let way = cheapest(r, x.nodes.len(), s, t, dearer)
+        if way.is_empty() { break }
+        for h in way { dearer.insert(h.pair, (dearer.get_cloned(h.pair) ?? 1.0) * AGAIN) }
+        let routes_ = std.text.join(served(x, way), "; ")
+        let same = !routes_.is_empty() && told_routes.contains(routes_)
+        for old in found {
+            // two ways that differ in one or two places are one way
+            let differ: u64 = 0
+            for i in 0..way.len() - 1 { let in_ = false; for j in 0..old.len() - 1 { if old[j].to == way[i].to { in_ = true } }; if !in_ { differ += 1 } }
+            for j in 0..old.len() - 1 { let in_ = false; for i in 0..way.len() - 1 { if old[j].to == way[i].to { in_ = true } }; if !in_ { differ += 1 } }
+            if differ <= 2 { same = true }
+        }
+        if same { continue }
+        told_routes.push(routes_)
+        found.push(way)
+        if found.len() == most { break }
+    }
+    if found.is_empty() { out.push("\n\nNo code path between them (links from documents do not count)."); return out }
+    for k in 0..found.len() {
+        let way = found[k]
+        let sum: f64 = 0.0
+        for h in way { sum += r.price[h.pair.to_u64()] }
+        let routes_ = std.text.join(served(x, way), "; ")
+        out.push("\n\nPath ${k + 1}: ${way.len()} hops, cost ${one_digit(sum)}, ${if routes_.is_empty() { "no HTTP route" } else { "routes: $routes_" }}\n  ${told_node(x, s)}")
+        let at = s
+        for h in way {
+            let e = x.edges[h.edge.to_u64()]
+            let name = rel_name(e.rel)
+            let http = if e.rel == HTTP && e.http != 0 { "   HTTP ${x.calls[e.http.to_u64()]}" } else { "" }
+            out.push("\n   ${if e.s.to_u64() == at { "--$name-->" } else { "<--$name--" }}$http\n  ${told_node(x, h.to.to_u64())}")
+            at = h.to.to_u64()
+        }
+    }
+    out.push("\n\nCost: calls, methods and requests are cheap, imports dearer, busy classes dearest. http_request and eloquent links are matched by name: check them in the file.")
+    out
+}
+
+priv fn one_digit(v: f64) -> str { let t = (v * 10.0 + 0.5).to_u64(); "${t / 10}.${t % 10}" }
+
+test "a word of its own, and the smallest on top" {
+    assert whole_word("login-page.tsx", "login")
+    assert !whole_word("loginpage", "login")
+    assert whole_word("a.b", "b")
+    let h: Vec<Spot2> = []
+    for v in [5.0f64, 1.0, 3.0, 2.0, 4.0] { heap_push(mut h, Spot2 { far: v, at: 0 }) }
+    let was = 0.0
+    while heap_pop(mut h) is .Some(s) { assert s.far > was; was = s.far }
+    assert was == 5.0
+}

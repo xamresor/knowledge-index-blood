@@ -1,0 +1,88 @@
+/// Exact search that does not mind accents: "Jurmala" finds "Jūrmala", and the other way round.
+namespace kib
+
+/// A plain letter and every form of it, a space between the letters (as in `knowledge-index-pg/bin/docs_grep.py`).
+priv const FORMS: str = "AÀÁÂÃÄÅĀĂĄǍǞǠǺȀȂȦḀẠẢẤẦẨẪẬẮẰẲẴẶ BḂḄḆ CÇĆĈĊČḈ DĎĐḊḌḎḐḒ EÈÉÊËĒĔĖĘĚȄȆȨḔḖḘḚḜẸẺẼẾỀỂỄỆ FḞ GĜĞĠĢǦǴḠ HĤĦȞḢḤḦḨḪ IÌÍÎÏĨĪĬĮİǏȈȊḬḮỈỊ JĴ KĶǨḰḲḴ LĹĻĽŁḶḸḺḼ MḾṀṂ NÑŃŅŇǸṄṆṈṊ OÒÓÔÕÖØŌŎŐƠǑǪǬȌȎȪȬȮȰṌṎṐṒỌỎỐỒỔỖỘỚỜỞỠỢ PṔṖ RŔŖŘȐȒṘṚṜṞ SŚŜŞŠȘṠṢṤṦṨ TŢŤȚṪṬṮṰ UÙÚÛÜŨŪŬŮŰŲƯǓǕǗǙǛȔȖṲṴṶṸṺỤỦỨỪỬỮỰ VṼṾ WŴẀẂẄẆẈ XẊẌ YÝŶŸȲẎỲỴỶỸ ZŹŻŽẐẒẔ aàáâãäåāăąǎǟǡǻȁȃȧḁạảấầẩẫậắằẳẵặ bḃḅḇ cçćĉċčḉ dďđḋḍḏḑḓ eèéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ fḟ gĝğġģǧǵḡ hĥħȟḣḥḧḩḫẖ iìíîïĩīĭįıǐȉȋḭḯỉị jĵǰ kķǩḱḳḵ lĺļľłḷḹḻḽ mḿṁṃ nñńņňǹṅṇṉṋ oòóôõöøōŏőơǒǫǭȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợ pṕṗ rŕŗřȑȓṙṛṝṟ sśŝşšșṡṣṥṧṩ tţťțṫṭṯṱẗ uùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữự vṽṿ wŵẁẃẅẇẉẘ xẋẍ yýÿŷȳẏẙỳỵỷỹ zźżžẑẓẕ"
+
+priv fn forms_of(c: std.text.Char) -> str {
+    if c == 32 { return "" }
+    for w in FORMS.split(" ") { for x in w.chars() { if x == c { return w.clone() } } }
+    ""
+}
+
+/// The pattern with each letter that has accented forms written as the class of them all. Escapes, group heads and
+/// named classes stay as they are. The pattern is already in the form Postgres reads.
+pub fn any_accent(pattern: str) -> str {
+    let p: Vec<std.text.Char> = []
+    for c in pattern.chars() { p.push(c) }
+    let out = ""
+    let i: u64 = 0
+    let inside = false
+    let first = false
+    while i < p.len() {
+        let c = p[i]
+        if c == '\\' {
+            let n: u64 = if i + 1 >= p.len() { 1 } else if p[i + 1] == 'u' { 6 } else if p[i + 1] == 'x' { 4 } else { 2 }
+            for k in i..std.num.min(i + n, p.len()) { std.text.push_char(mut out, p[k]) }
+            i += n
+            first = false
+            continue
+        }
+        if inside {
+            if c == ']' && !first { inside = false; out.push("]"); i += 1; continue }
+            if c == '[' && i + 1 < p.len() && (p[i + 1] == ':' || p[i + 1] == '.' || p[i + 1] == '=') {
+                let k = i + 2
+                while k < p.len() && p[k] != ']' { k += 1 }
+                for j in i..std.num.min(k + 1, p.len()) { std.text.push_char(mut out, p[j]) }
+                i = k + 1
+                first = false
+                continue
+            }
+            if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' && p[i + 2] != '\\' && p[i + 2] != '[' {
+                for j in i..i + 3 { std.text.push_char(mut out, p[j]) }
+                for w in FORMS.split(" ") {
+                    let base = w.byte(0).to_u32()
+                    if base >= c && base <= p[i + 2] { out.push(w[1..w.len()]) }
+                }
+                i += 3
+                first = false
+                continue
+            }
+            let f = forms_of(c)
+            if f.is_empty() { std.text.push_char(mut out, c) } else { out.push(f) }
+            i += 1
+            first = false
+            continue
+        }
+        if c == '[' {
+            inside = true
+            first = true
+            out.push("[")
+            i += 1
+            if i < p.len() && p[i] == '^' { out.push("^"); i += 1 }
+            continue
+        }
+        if c == '(' && i + 1 < p.len() && p[i + 1] == '?' {
+            out.push("(?")
+            i += 2
+            while i < p.len() && p[i] < 128 && std.text.is_alphanumeric(p[i]) { std.text.push_char(mut out, p[i]); i += 1 }
+            continue
+        }
+        let f = forms_of(c)
+        if f.is_empty() { std.text.push_char(mut out, c) } else { out.push("[$f]") }
+        i += 1
+    }
+    out
+}
+
+test "letters are searched in all their forms, the rest of a pattern stays" {
+    assert any_accent("q\\y-1") == "q\\y-1"
+    assert any_accent("[[:alpha:]]") == "[[:alpha:]]"
+    assert any_accent("(?:q)") == "(?:q)"
+    assert any_accent("u").contains("ū") && any_accent("u").starts_with("[u")
+    assert any_accent("ū") == any_accent("u")
+    assert any_accent("[a-c]").contains("č") && !any_accent("[a-c]").contains("ē")
+    assert any_accent("[]q]") == "[]q]"
+    assert any_accent("и") == "и"
+    assert any_accent("U").contains("Ū") && !any_accent("U").contains("ū")
+}

@@ -1,0 +1,46 @@
+/// The log: one line for one event, `time LEVEL process text`. `KI_LOG` says from which level on lines are written.
+/// The words of a question are written at the level debug only.
+namespace kib
+
+@derive(Copy)
+pub enum Level { Debug, Info, Warn, Error }
+
+pub shareable service Log {
+    fn line(level: Level, text: str);
+    /// Would a line of this level be written? For text that costs something to make.
+    fn has(level: Level) -> bool;
+}
+
+priv fn rank_of(l: Level) -> i64 { match l { .Debug => 0, .Info => 1, .Warn => 2, .Error => 3 } }
+
+/// Unknown words are refused at the start, so a typing error does not silence the log.
+pub fn level_of(word: str) -> Option<Level> {
+    match std.text.lower(word) { "debug" => .Some(.Debug), "info" => .Some(.Info), "warn" => .Some(.Warn), "error" => .Some(.Error), _ => .None }
+}
+
+/// One line stays one line, and nobody's key gets into the log.
+pub fn log_line(time: str, level: Level, name: str, text: str) -> str {
+    let flat = ""
+    for c in clean(text).chars() { if c < 32 || c == 127 { flat.push(" ") } else { std.text.push_char(mut flat, c) } }
+    let word = match level { .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+    "$time $word $name $flat\n"
+}
+
+/// `apart`: standard output instead of standard error; a desk's standard error is kept for its last words.
+pub layer Lines(low: Level, name: str, apart: bool): Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn has(level: Level) -> bool { rank_of(level) >= rank_of(low) }
+
+    fn line(level: Level, text: str) {
+        if rank_of(level) < rank_of(low) { return }
+        let t = std.sys.Clock.wall()
+        let l = log_line(std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000 }), level, name, text)
+        let _ = if apart { try std.sys.Stdio.write_out(l) } else { try std.sys.Stdio.write_err_bytes(l) }
+    }
+}
+
+test "one line, no keys" {
+    let l = log_line("T", .Warn, "desk-1", "a\nb\tc")
+    assert l == "T WARN desk-1 a b c\n"
+    assert level_of("WARN") is .Some(.Warn)
+    assert level_of("loud") is .None
+}

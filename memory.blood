@@ -1,0 +1,121 @@
+/// The code graph and the code index, read once for a published build and shared by every thread. A new build makes a
+/// new copy; a call that runs keeps the one it started with.
+namespace kib
+
+pub struct GNode { id: str, label: str, kind: str, project: str, src: u32, line: u32, domain: str }
+
+/// `s` depends on `t` as the build wrote it. `src`: the file the link was found in. `http`: a place in `Graph.calls`, 0 = none.
+@derive(Copy)
+pub struct GEdge { s: u32, t: u32, rel: u8, src: u32, http: u32 }
+
+pub struct Graph { nodes: Vec<GNode>, edges: Vec<GEdge>, files: Vec<str>, calls: Vec<str>, at: std.Map<str, u32> }
+
+pub struct Brain { build: i64, code: CodeIndex, graph: Graph }
+
+pub fn Brain.empty() -> Brain { Brain { build: -1, code: CodeIndex.empty(), graph: Graph { nodes: [], edges: [], files: [""], calls: [""], at: std.Map.new() } } }
+
+/// The relations a path, a map or a review reads; the place in this list is `GEdge.rel`.
+pub const RELATIONS: [str; 27] = ["http_request", "calls", "indirect_call", "method", "contains", "eloquent", "fk", "sql", "defines_table", "references", "references_constant",
+    "imports", "imports_from", "re_exports", "dynamic_import", "case_of", "uses_config", "inherits", "implements", "mixes_in", "extends", "uses", "embeds", "documents", "explains", "links_to", "rationale_for"]
+pub const HTTP: u8 = 0
+pub const METHOD: u8 = 3
+pub const CONTAINS: u8 = 4
+pub const RATIONALE: u8 = 26
+
+pub fn rel_name(r: u8) -> str { RELATIONS[r.to_u64()].clone() }
+
+/// Does a change of the target touch the source?
+pub fn depends(r: u8) -> bool {
+    match rel_name(r) {
+        "calls" | "references" | "imports" | "imports_from" | "inherits" | "implements" | "uses" | "indirect_call" | "mixes_in" | "eloquent" | "http_request" | "references_constant" | "re_exports" | "uses_config" => true
+        _ => false
+    }
+}
+pub fn is_doc_link(r: u8) -> bool { r >= 23 && r <= 25 }
+
+pub fn is_container(k: str) -> bool {
+    match k { "class" | "model" | "controller" | "interface" | "trait" | "service" | "request" | "resource" | "enum" => true, _ => false }
+}
+pub fn is_symbol(k: str) -> bool { is_container(k) || k == "method" || k == "function" || k == "symbol" }
+pub fn is_class(k: str) -> bool { is_container(k) && k != "request" && k != "resource" }
+
+pub fn Graph.src(x: Graph, i: u64) -> view str { x.files[x.nodes[i].src.to_u64()] }
+
+/// `app/X.php:L12`, as an answer names a place.
+pub fn Graph.place(x: Graph, i: u64) -> str {
+    let n = x.nodes[i]
+    let f = x.files[n.src.to_u64()]
+    if n.line == 0 || f.is_empty() { f.clone() } else { "$f:L${n.line}" }
+}
+
+priv fn intern(mut all: Vec<str>, mut known: std.Map<str, u32>, s: str) -> u32 {
+    if s.is_empty() { return 0 }
+    if known.get_cloned(s) is .Some(k) { return k }
+    let k = all.len().to_u32()
+    all.push(s.clone())
+    known.insert(s.clone(), k)
+    k
+}
+
+priv fn load_graph(mut c: pg.Conn, build: i64) -> Graph needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let x = Graph { nodes: [], edges: [], files: [""], calls: [""], at: std.Map.new() }
+    let known: std.Map<str, u32> = std.Map.new()
+    let r = ask(mut c, "SELECT id, label, type, project, coalesce(attrs->>'source_file', ''), coalesce(attrs->>'source_location', ''), coalesce(attrs->>'domain', '') FROM nodes WHERE build_id = $$1::bigint AND type <> 'domain' AND project <> 'domain' ORDER BY seq", [text("$build")])?
+    for i in 0..r.len() {
+        let at = r.s(i, 5)
+        let line: u32 = if at.starts_with("L") { (pg.decode_i64(at[1..at.len()]) ?? 0).to_u32() } else { 0 }
+        x.at.insert(r.s(i, 0), i.to_u32())
+        x.nodes.push(GNode { id: r.s(i, 0), label: r.s(i, 1), kind: r.s(i, 2), project: r.s(i, 3), src: intern(mut x.files, mut known, r.s(i, 4)), line, domain: r.s(i, 6) })
+    }
+    let code: std.Map<str, u8> = std.Map.new()
+    let names: Vec<str> = []
+    for i in 0..RELATIONS.len() { code.insert(RELATIONS[i].clone(), i.to_u8()); names.push(RELATIONS[i].clone()) }
+    let paths: std.Map<str, u32> = std.Map.new()
+    let e = ask(mut c, "SELECT source, target, relation, coalesce(attrs->>'source_file', ''), coalesce(nullif(attrs->>'http_method', '') || ' ' || nullif(attrs->>'http_uri', ''), '') FROM edges WHERE build_id = $$1::bigint AND relation = ANY ($$2::text[]) ORDER BY seq", [text("$build"), list(names)])?
+    for i in 0..e.len() {
+        let .Some(s) = x.at.get_cloned(e.s(i, 0)) else { continue }
+        let .Some(t) = x.at.get_cloned(e.s(i, 1)) else { continue }
+        let rel = code.get_cloned(e.s(i, 2)) ?? 0
+        if s == t || (is_doc_link(rel) && x.nodes[s.to_u64()].kind == "doc" && x.nodes[t.to_u64()].kind == "doc") { continue }
+        x.edges.push(GEdge { s, t, rel, src: intern(mut x.files, mut known, e.s(i, 3)), http: intern(mut x.calls, mut paths, e.s(i, 4)) })
+    }
+    x
+}
+
+/// The memory of the published build; read from the database when a new build is out. Free it with `release`.
+pub fn brain_of(mut c: pg.Conn, slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>) -> std.sync.Shared<Brain> needs { Log, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let build = build_of(mut c)?
+    std.sync.Shared.with_mutex(slot) { mut x =>
+        let has_ = std.sync.Shared.with(x) { b => b.build }
+        if has_ != build {
+            let made = std.sync.Shared.new(Brain { build, code: index_code(mut c, build)?, graph: load_graph(mut c, build)? })
+            Log.line(.Info, "read the graph of build $build")
+            let old = std.mem.replace(mut x, move made)
+            old.release()
+        }
+        x.share()
+    }
+}
+
+/// Which nodes this caller may see, and which of them belong to the projects asked for. A limited caller does not see a
+/// node without a file: nothing says whose it is.
+pub fn Graph.seen(x: Graph, g: Grantee, only: [str]) -> Vec<bool> {
+    let by_file: std.Map<str, bool> = std.Map.new()
+    let out: Vec<bool> = Vec.with_capacity(x.nodes.len())
+    for n in x.nodes {
+        if only.len() > 0 && !has(only, n.project) { out.push(false); continue }
+        if g.all { out.push(true); continue }
+        if n.src == 0 || !g.project(n.project) { out.push(false); continue }
+        let key = "${n.project}:${n.src}"
+        let ok = match by_file.get_cloned(key) { .Some(k) => k, .None => { let k = g.sees(n.project, x.files[n.src.to_u64()]); by_file.insert(key, k); k } }
+        out.push(ok)
+    }
+    out
+}
+
+/// (who depends, on what). The index may hold a link either way round; the file it was found in is the one that depends.
+pub fn Graph.orient(x: Graph, e: GEdge) -> (u64, u64) {
+    let a = e.s.to_u64()
+    let b = e.t.to_u64()
+    if e.rel != HTTP && e.src != 0 && x.nodes[b].src == e.src && x.nodes[a].src != e.src { (b, a) } else { (a, b) }
+}

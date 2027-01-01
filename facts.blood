@@ -1,0 +1,245 @@
+/// What the server knows about one file, the connections between services and the gaps the build found.
+namespace kib
+
+/// Where the checkouts are: the folders of each project, as the build wrote them into `sources.json`. Empty = no git facts.
+pub fn code_folder(sources: str, project: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if sources.is_empty() { return .None }
+    let .Ok(raw) = try std.sys.Fs.read(sources) else { return .None }
+    let .Ok(v) = try std.json.Value.parse_bytes(raw) else { return .None }
+    let .Some(all) = v.get_view("projects") else { return .None }
+    let .Some(mine) = all.get_view(project) else { return .None }
+    for i in 0..mine.len() {
+        let .Some(one) = mine.at_view(i) else { continue }
+        let base = match one.at_view(0) { .Some(b) => b.as_str() ?? "", .None => "" }
+        let folder_ = match one.at_view(1) { .Some(f) => f.as_str() ?? "", .None => "" }
+        if !base.is_empty() && folder_.starts_with("/") && path.starts_with("$base/") { return .Some("$folder_/${path[base.len() + 1..path.len()]}") }
+    }
+    .None
+}
+
+/// One read-only git command in the folder of a file. The folder holds what people committed, so nothing its own settings
+/// name may run: no hooks, no monitor, no repository hidden inside the repository.
+priv fn git(file: str, args: [str]) -> Option<str> needs { Log, std.sys.Process } { git_run(file, args, true) }
+priv fn git_at(file: str, args: [str]) -> Option<str> needs { Log, std.sys.Process } { git_run(file, args, false) }
+
+priv fn git_run(file: str, args: [str], name_it: bool) -> Option<str> needs { Log, std.sys.Process } {
+    let at = file.rfind("/") ?? 0
+    let cmd = std.sys.command("git")
+    for a in ["-c", "safe.directory=*", "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", file[0..at].clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    if name_it { std.sys.arg(mut cmd, "--"); std.sys.arg(mut cmd, file[at + 1..file.len()].clone()) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C.UTF-8"])
+    cmd.timeout_ns = 5_000_000_000
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .None { Log.line(.Debug, "git gave nothing for ${file[at + 1..file.len()]}") }
+    match done { .Some(o) => .Some(o.stdout.clone()), .None => .None }
+}
+
+/// git says "no signature" also of a signed commit it cannot check; here it has no keys, so a signed one is "cannot-check".
+priv fn signature(letter_: str, signed: bool) -> str {
+    match letter_ { "G" => "good", "U" => "good-untrusted", "B" => "bad", "X" => "expired", "Y" => "expired-key", "R" => "revoked-key", "N" => if signed { "cannot-check" } else { "none" }, _ => "cannot-check" }
+}
+
+/// (project, path, line) of `project:path:line`; the project may be left out.
+pub fn split_place(raw: str) -> (str, str, u64) {
+    let t = raw.trim()
+    let line: u64 = 0
+    if (try t.rfind(":")) is .Ok(at) {
+        let tail = t[at + 1..t.len()].clone()
+        if tail.starts_with("L") { tail = tail[1..tail.len()].clone() }
+        let end = tail.find("-") ?? tail.len()
+        if (try pg.decode_i64(tail[0..end])) is .Ok(n) { if n > 0 { line = n.to_u64(); t = t[0..at].clone() } }
+    }
+    match (try t.find(":")) { .Ok(at) => (t[0..at].clone(), t[at + 1..t.len()].clone(), line), .Err(_) => ("", t, line) }
+}
+
+priv fn hidden_file(path: str) -> bool { last_of(path, "/").starts_with(".env") || "/$path".contains("/bootstrap/cache/") }
+
+/// The facts of one indexed file, no line of its text.
+priv fn report(mut c: pg.Conn, x: Graph, g: Grantee, seen: [bool], routes_: [Contract], sources: str, project: str, path: str, line: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Fs, Log, std.sys.Process } fails { pg.Error } {
+    let f = ask(mut c, "SELECT size, mtime, encode(sha256(convert_to(content, 'UTF8')), 'hex') FROM code_files WHERE project = $$1 AND path = $$2", [text(project), text(path)])?
+    let out = "$project:$path"
+    let lean = !g.all
+    match code_folder(sources, project, path) {
+        .Some(file) => {
+            out.push("\ngit: ${match last_commit(file, !lean) { .Some(l) => l, .None => "(no git checkout of this file on the server)" }}")
+            if line > 0 { out.push("\nline $line: ${match blamed(file, line, !lean) { .Some(l) => l, .None => "(no such line, or git cannot tell)" }}") }
+        }
+        .None => out.push("\ngit: (this server holds no checkouts)")
+    }
+    if f.len() > 0 {
+        out.push("\nfile: ${f.s(0, 0)} bytes · modified ${stamp_of(f.num(0, 1))}${if lean { "" } else { " · sha256 of the indexed text ${f.s(0, 2)}" }}")
+    }
+    let names: Vec<str> = []
+    let classes: Vec<str> = []
+    let more: u64 = 0
+    for i in 0..x.nodes.len() {
+        let n = x.nodes[i]
+        if !seen[i] || n.project != project || x.src(i) != path || n.kind == "rationale" { continue }
+        if is_class(n.kind) { classes.push(n.label.clone()) }
+        if names.len() < 20 { names.push("${n.label} (${n.kind})") } else { more += 1 }
+    }
+    if !names.is_empty() { out.push("\ndefines: ${std.text.join(names, ", ")}${if more > 0 { ", … $more more" } else { "" }}") }
+    let served_: Vec<str> = []
+    for r in routes_ {
+        if r.project != project || !has(classes, class_of(r.action)) { continue }
+        served_.push("  ${r.method} /${r.uri} → ${r.action} · ${r.callers.len()} caller${if r.callers.len() == 1 { "" } else { "s" }}${match r.defined { .Some(d) => " · defined $d", .None => "" }}")
+    }
+    if !served_.is_empty() {
+        out.push("\nroutes served (${served_.len()}):")
+        for i in 0..std.num.min(served_.len(), 20) { out.push("\n${served_[i]}") }
+        if served_.len() > 20 { out.push("\n  … ${served_.len() - 20} more") }
+    }
+    out
+}
+
+priv fn stamp_of(seconds: f64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }) }
+
+priv const SHAPE: str = "%H%x1f%aI%x1f%an%x1f%ae%x1f%G?%x1f%GS"
+
+/// `who`: may the caller read who wrote it? A commit's author is a claim: anybody can write any name there.
+priv fn told_commit(row: str, who: bool, signed: bool) -> Option<str> {
+    let p = row.trim().split("\u{1f}")
+    if p.len() != 6 || p[0].len() < 40 { return .None }
+    let name = if who { " · author (claimed) ${p[2]} <${p[3]}>" } else { "" }
+    let signer = if who && (p[4] == "G" || p[4] == "U") && !p[5].is_empty() { " · signer ${p[5]}" } else { "" }
+    .Some("${p[0]} · ${p[1]}$name · signature ${signature(p[4], signed)}$signer")
+}
+
+priv fn has_signature(file: str, commit: str) -> bool needs { Log, std.sys.Process } {
+    match git_at(file, ["cat-file", "commit", commit.clone()]) { .Some(t) => { let end = t.find("\n\n") ?? t.len(); t[0..end].contains("\ngpgsig") }, .None => false }
+}
+
+priv fn last_commit(file: str, who: bool) -> Option<str> needs { Log, std.sys.Process } {
+    let .Some(row) = git(file, ["log", "-1", "--format=$SHAPE"]) else { return .None }
+    told_commit(row, who, has_signature(file, row[0..std.num.min(row.len(), 40)]))
+}
+
+/// The commit that last changed one line.
+priv fn blamed(file: str, line: u64, who: bool) -> Option<str> needs { Log, std.sys.Process } {
+    // --no-textconv: a committed .gitattributes may name a filter, and its program must not run here
+    let .Some(out) = git(file, ["blame", "--porcelain", "--no-textconv", "-L", "$line,$line"]) else { return .None }
+    if out.len() < 40 { return .None }
+    let commit = out[0..40].clone()
+    if std.text.trim_matches(commit, "0").is_empty() { return .Some("(in no commit yet)") }
+    let .Some(row) = git_at(file, ["log", "--no-walk", "--format=$SHAPE", commit.clone()]) else { return .None }
+    told_commit(row, who, has_signature(file, commit))
+}
+
+pub fn file_info(mut c: pg.Conn, x: Graph, g: Grantee, sources: str, path: str, route: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Fs, Log, std.sys.Process } fails { pg.Error } {
+    let routes_ = routes_of(mut c, g)?
+    let seen = x.seen(g, [])
+    if !path.trim().is_empty() {
+        let (project, file, line) = split_place(path)
+        let r = ask(mut c, "SELECT project, path FROM code_files WHERE ($$1 = '' OR project = $$1) AND (path = $$2 OR right(path, length($$2) + 1) = '/' || $$2) ORDER BY path <> $$2, project, path COLLATE \"C\"", [text(project), text(std.text.trim_matches(file, "/"))])?
+        let hits: Vec<(str, str)> = []
+        for i in 0..r.len() { if g.sees(r.s(i, 0), r.s(i, 1)) && !hidden_file(r.s(i, 1)) { hits.push((r.s(i, 0), r.s(i, 1))) } }
+        if hits.is_empty() && no_code_text(mut c)? { return NO_CODE_TEXT.clone() }
+        if hits.is_empty() { return "(no such file in the indexed code you may see: ${path.trim()}; a document: docs_get)" }
+        let out = report(mut c, x, g, seen, routes_, sources, hits[0].0, hits[0].1, line)?
+        if hits.len() > 1 {
+            out.push("\n\n(the name fits ${hits.len()} files; the others:")
+            for i in 1..std.num.min(hits.len(), 6) { out.push(" ${hits[i].0}:${hits[i].1}") }
+            out.push("${if hits.len() > 6 { " …" } else { "" }})")
+        }
+        return out
+    }
+    let words = std.text.split_whitespace(std.text.lower(route))
+    let files: Vec<(str, str)> = []
+    let lost: Vec<str> = []
+    let any = false
+    for r in routes_ {
+        let hay = std.text.lower("${r.method} /${r.uri} ${r.name ?? ""} ${r.action}")
+        let ok = true
+        for w in words { if !hay.contains(w) { ok = false } }
+        if !ok { continue }
+        any = true
+        let cls = class_of(r.action)
+        let found = ""
+        for i in 0..x.nodes.len() { if found.is_empty() && seen[i] && x.nodes[i].project == r.project && is_class(x.nodes[i].kind) && x.nodes[i].label == cls { found = x.src(i).to_owned() } }
+        if found.is_empty() { lost.push("  ${r.method} /${r.uri} → ${r.action} [${r.project}]"); continue }
+        let had = false
+        for f in files { if f.0 == r.project && f.1 == found { had = true } }
+        if !had { files.push((r.project.clone(), found)) }
+    }
+    if !any { return "(no route you may see matches: ${route.trim()})" }
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(files.len(), 5) { parts.push(report(mut c, x, g, seen, routes_, sources, files[i].0, files[i].1, 0)?) }
+    if files.len() > 5 { parts.push("(${files.len() - 5} more files match: narrow the route)") }
+    if !lost.is_empty() { lost.truncate(20); parts.push("routes whose controller file the index does not hold:\n${std.text.join(lost, "\n")}") }
+    std.text.join(parts, "\n\n")
+}
+
+// ------------------------------------------------------------------------------------------- between services
+
+@derive(std.Json)
+priv struct Link { from: str, to: str, protocol: str = "", summary: str = "", doc: str = "" }
+
+/// A limited caller sees a connection of its projects; the other end, when it may not see it, is "(hidden)", and so is what
+/// the line says about it.
+pub fn connections(mut c: pg.Conn, g: Grantee, service: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT row::text FROM index_rows WHERE kind = 'connections' ORDER BY seq", [])?
+    let rows: Vec<str> = []
+    let known: Vec<str> = []
+    let want = std.text.lower(service.trim())
+    for i in 0..r.len() {
+        let .Ok(k) = try std.json.decode<Link>(r.s(i, 0)) else { continue }
+        let a = g.project(k.from)
+        let b = g.project(k.to)
+        if !a && !b { continue }
+        let from = if a { k.from.clone() } else { "(hidden)" }
+        let to = if b { k.to.clone() } else { "(hidden)" }
+        for n in [from.clone(), to.clone()] { if n != "(hidden)" && !has(known, n) { known.push(n.clone()) } }
+        if !want.is_empty() && std.text.lower(from) != want && std.text.lower(to) != want { continue }
+        rows.push("$from -> $to | ${if k.protocol.is_empty() { "?" } else { k.protocol }}${if a && b { " | ${k.summary}${if k.doc.is_empty() { "" } else { "\n    doc: ${k.doc}" }}" } else { "" }}")
+    }
+    known.sort()
+    if rows.is_empty() {
+        if want.is_empty() { return "(no connections: no contract docs and no frontend calls found in the projects you may see)" }
+        return "(no connections of '$want'; services: ${if known.is_empty() { "none you can see" } else { std.text.join(known, ", ") }})"
+    }
+    rows.sort()
+    std.text.join(rows, "\n")
+}
+
+@derive(std.Json)
+priv struct Gap { project: str, kind: str, @std.Json(rename: "where") where_: str = "", message: str = "", others: Vec<str> = [] }
+
+/// `which`: a project, a kind, or project/kind; empty = all.
+pub fn problems(mut c: pg.Conn, g: Grantee, which: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT row::text FROM index_rows WHERE kind = 'problems' ORDER BY seq", [])?
+    let want = std.text.lower(which.trim())
+    let rows: Vec<Gap> = []
+    for i in 0..r.len() {
+        let .Ok(k) = try std.json.decode<Gap>(r.s(i, 0)) else { continue }
+        if !g.project(k.project) { continue }
+        let p = std.text.lower(k.project)
+        let kind = std.text.lower(k.kind)
+        if !want.is_empty() && want != p && want != kind && want != "$p/$kind" { continue }
+        let words = k.message.clone()
+        for o in k.others { if !g.project(o) { words = words.replace(o, "(hidden)") } }
+        k.message = words
+        // the folders of the server are nobody's business but the owner's
+        if !g.all && k.where_.starts_with("/") { let tail = k.where_.split("/"); k.where_ = "${k.project}:${std.text.join(tail[std.num.max(3, tail.len()) - 3..tail.len()].to_vec(), "/")}" }
+        rows.push(k)
+    }
+    if rows.is_empty() { return if g.all { "(no problems)" } else { "(no problems in your projects)" } }
+    rows.sort_by({ a, b => if a.project != b.project { a.project.cmp(b.project) } else if a.kind != b.kind { a.kind.cmp(b.kind) } else { a.where_.cmp(b.where_) } })
+    let count: Vec<(str, u64)> = []
+    for k in rows {
+        let key = "${k.project}/${k.kind}"
+        if count.len() > 0 && count[count.len() - 1].0 == key { count[count.len() - 1].1 += 1 } else { count.push((key, 1)) }
+    }
+    let heads: Vec<str> = []
+    for k in count { heads.push("${k.0} ${k.1}") }
+    let out = "Problems: ${std.text.join(heads, ", ")}\n"
+    for k in rows { out.push("\n[${k.project}] ${k.kind} ${k.where_}\n    ${k.message}") }
+    out
+}
+
+test "a place is a project, a path and a line" {
+    assert split_place("api:app/X.php:12") == ("api", "app/X.php", 12)
+    assert split_place("app/X.php:12-40") == ("", "app/X.php", 12)
+    assert split_place("api:app/X.php") == ("api", "app/X.php", 0)
+    assert split_place("app/X.php") == ("", "app/X.php", 0)
+}

@@ -1,0 +1,86 @@
+/// The one folder this server may write to. A file put there is read by the next build. Nothing is ever deleted, and a file
+/// is written over only when asked. Writing needs `"write": true` in the access file, seeing the inbox is not enough.
+namespace kib
+
+priv const INBOX: str = "inbox"
+priv const KNOWN: str = " .adoc .asice .bdoc .csv .doc .docx .edoc .eml .epub .htm .html .ipynb .jpeg .jpg .md .msg .odt .org .pdf .png .pptx .rst .rtf .sce .srt .tif .tiff .tsv .txt .vtt .xls .xlsm .xlsx "
+priv const FULL: u64 = 500 * 1024 * 1024
+pub const NO_INBOX: str = "no inbox for you here"
+
+priv fn good_name(name: str) -> str fails { Refused } {
+    let n = name.trim()
+    let odd = n.is_empty() || n.starts_with(".") || n.contains("/") || n.contains("\\") || n.len() > 200
+    for c in n.chars() { if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 || hidden(c) { odd = true } }
+    if odd { fail Refused { why: "'name' is a plain file name: no folder, no dot in front, no invisible characters, at most 200 bytes" } }
+    let end = match (try n.rfind(".")) { .Ok(at) => std.text.lower(n[at..n.len()]), .Err(_) => "" }
+    if end.is_empty() || !KNOWN.contains(" $end ") { fail Refused { why: "the index does not read '${if end.is_empty() { "a file without an ending" } else { end }}'; it reads${KNOWN.trim_end()}" } }
+    n
+}
+
+priv struct Held { name: str, size: u64, at: i64 }
+
+priv fn held(folder_: str) -> Vec<Held> needs { std.sys.Fs } fails { Refused } {
+    let .Ok(all) = try std.sys.Fs.list(folder_) else { fail Refused { why: "the inbox folder cannot be read" } }
+    let out: Vec<Held> = []
+    for e in all {
+        if e.name.starts_with(".") || !(e.kind is .File) { continue }
+        let .Ok(st) = try std.sys.Fs.stat("$folder_/${e.name}") else { continue }
+        out.push(Held { name: e.name.clone(), size: st.len, at: st.modified.ns })
+    }
+    out.sort_by({ a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.name.cmp(b.name) } })
+    out
+}
+
+pub fn inbox_list(g: Grantee, folder_: str) -> str needs { std.sys.Fs } fails { Refused } {
+    if folder_.is_empty() || !g.project(INBOX) { fail Refused { why: NO_INBOX } }
+    let out = ""
+    for f in held(folder_)? {
+        if !g.sees(INBOX, f.name) { continue }
+        out.push("${std.time.format_rfc3339(std.time.Timestamp { ns: f.at / 1_000_000_000 * 1_000_000_000 })}  ${f.size}  ${f.name}\n")
+    }
+    if out.is_empty() { "The inbox is empty." } else { out }
+}
+
+pub fn inbox_put(g: Grantee, folder_: str, name: str, body: str, packed: str, over: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    if folder_.is_empty() || !g.write || !g.project(INBOX) { fail Refused { why: "$NO_INBOX: writing needs a right of its own" } }
+    let file = good_name(name)?
+    if body.is_empty() == packed.is_empty() { fail Refused { why: "give either 'text' or 'base64', and not an empty one" } }
+    let data: Vec<u8> = []
+    if packed.is_empty() { let b: [u8] = body; data = b.to_vec() } else {
+        let tight = ""
+        for w in std.text.split_whitespace(packed) { tight.push(w) }
+        let .Ok(d) = try std.enc.base64_decode_vec(tight, std.enc.Base64.Standard) else { fail Refused { why: "'base64' cannot be read" } }
+        data = d
+    }
+    if data.is_empty() { fail Refused { why: "the file is empty" } }
+    let used: u64 = 0
+    for f in held(folder_)? { if f.name != file { used += f.size } }
+    if used + data.len() > FULL { fail Refused { why: "the inbox is full (500 MB)" } }
+    let target = "$folder_/$file"
+    let kind: Option<std.sys.Stat> = try std.sys.Fs.stat(target)
+    if kind is .Some(st) && !(st.kind is .File) { fail Refused { why: "'$file' is a folder or a link in the inbox" } }
+    let .Ok(luck) = try std.sys.Random.bytes(8) else { fail Refused { why: "no random name for the draft" } }
+    let some = std.enc.hex_str(luck)
+    let draft = "$folder_/.put-$some"
+    // a reader sees the old file or the whole new one, never a part
+    let placed: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(draft, .CreateNew)?
+        let wrote = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        wrote?
+        if over { std.sys.Fs.rename(draft, target)? } else { std.sys.Fs.link_os(std.path.OsPath.from_str(draft), std.path.OsPath.from_str(target))? }
+    }
+    if !over || placed is .Err(_) { let _ = try std.sys.Fs.remove(draft) }
+    match placed {
+        .Ok(_) => "Saved inbox/$file (${data.len()} bytes). Search finds it after the next refresh of the index."
+        .Err(e) => {
+            if e.kind is .Exists { fail Refused { why: "'$file' is already there; another name, or replace: true" } }
+            fail Refused { why: "cannot write to the inbox: ${e.kind}" }
+        }
+    }
+}
+
+test "only plain names of files the index reads" {
+    assert (try good_name("note.md")) is .Ok("note.md")
+    for bad in ["../a.md", "a/b.md", ".hidden.md", "a", "a.exe", "", "a\u{200b}.md", "a\n.md"] { assert (try good_name(bad)) is .Err(_) }
+}

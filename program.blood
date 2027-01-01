@@ -1,0 +1,92 @@
+/// The line to the sandbox where an agent's program runs: another container with no network, no files and no way back but
+/// this one. One JSON object a line: the program and its limits go in; a line with `call` asks for a tool, a line with
+/// `done` is the end.
+namespace kib
+
+@derive(std.Json)
+priv struct Start { code: str, deadline_ms: i64, max_output: i64, max_calls: i64, memory_mb: i64 }
+
+@derive(std.Json)
+pub struct Said { call: str = "", args: Option<std.json.Value> = .None, done: bool = false, output: str = "", value: Option<std.json.Value> = .None, error: Option<str> = .None, calls: i64 = 0 }
+
+pub const PROGRAM_SECONDS: u64 = 20
+pub const PROGRAM_CALLS: i64 = 30
+pub const PROGRAM_OUT: u64 = 60_000
+priv const LINE_MAX: u64 = 4_000_000
+
+pub linear struct Sandbox { fd: std.os.Fd, got: std.bytes.Bytes }
+
+priv fn lost(what: str) -> Refused { Refused { why: "the sandbox $what" } }
+
+pub fn sandbox_open(socket: str, code: str) -> Sandbox needs { std.sys.Net, std.sys.Unix } fails { Refused } {
+    let .Ok(fd) = try std.sys.Unix.connect(socket) else { fail lost("does not answer") }
+    let b = Sandbox { fd: move fd, got: std.bytes.Bytes.new() }
+    let first = std.json.encode(Start { code: code.clone(), deadline_ms: PROGRAM_SECONDS.to_i64() * 1000, max_output: PROGRAM_OUT.to_i64(), max_calls: PROGRAM_CALLS, memory_mb: 64 })
+    match (try b.say(first)) {
+        .Ok(_) => b
+        .Err(e) => { b.close(); fail e }
+    }
+}
+
+pub fn Sandbox.say(b: Sandbox, line: str) needs { std.sys.Net } fails { Refused } {
+    match (try std.sys.Net.send(b.fd, "$line\n")) { .Ok(_) => {}, .Err(_) => fail lost("closed the line") }
+}
+
+/// The next line, waiting until `until` (the clock's nanoseconds).
+pub fn Sandbox.hear(mut b: Sandbox, until: u64) -> Said needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let .Ok(q) = try std.sys.Poll.open() else { fail lost("cannot be waited for") }
+    defer { let _ = try std.sys.Poll.close(mut q) }
+    if (try std.sys.Poll.register_fd(mut q, std.os.Fd.borrow(b.fd), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { fail lost("cannot be waited for") }
+    let events: Vec<std.sys.PollEvent> = []
+    let looked: u64 = 0
+    loop {
+        let all: [u8] = b.got.view_of()
+        let at = looked
+        while at < all.len() && all[at] != '\n' { at += 1 }
+        if at < all.len() {
+            let .Ok(row) = try std.text.from_utf8_slice(all[0..at]) else { fail lost("sent a line that is not text") }
+            let said: Option<Said> = try std.json.decode<Said>(row)
+            let rest = all[at + 1..all.len()].to_vec()
+            b.got.clear()
+            b.got.push_bytes(rest)
+            match said { .Some(s) => return s, .None => fail lost("sent a line it should not") }
+        }
+        looked = at
+        if looked > LINE_MAX { fail lost("sent too long a line") }
+        let now = std.sys.Clock.now()
+        if now >= until { fail lost("did not answer in time") }
+        let .Ok(n) = try std.sys.Poll.wait(mut q, mut events, .Some(until - now)) else { fail lost("cannot be waited for") }
+        if n == 0 { continue }
+        match (try std.sys.Net.recv(b.fd, mut b.got)) { .Ok(0) => fail lost("stopped"), .Ok(_) => {}, .Err(_) => fail lost("closed the line") }
+    }
+}
+
+pub fn Sandbox.close(move b: Sandbox) needs { std.sys.Net } {
+    let Sandbox { fd, got: _ } = move b
+    let _ = try std.sys.Net.close(move fd)
+}
+
+@derive(std.Json)
+priv struct Told { result: str }
+@derive(std.Json)
+priv struct Wrong { error: str }
+
+pub fn answer_line(r: Result<str, str>) -> str {
+    match r { .Ok(t) => std.json.encode(Told { result: t.clone() }), .Err(e) => std.json.encode(Wrong { error: e.clone() }) }
+}
+
+priv fn cut_to(t: str, what: str) -> str {
+    let n: u64 = 0
+    for (i, _) in t.char_indices() { if n == PROGRAM_OUT { return "${t[0..i]}\n… (the $what is cut at $PROGRAM_OUT characters: return less)" }; n += 1 }
+    t.clone()
+}
+
+/// What the caller reads of a finished program.
+pub fn told_end(s: Said) -> str {
+    let parts: Vec<str> = []
+    if !s.output.trim().is_empty() { parts.push(cut_to(s.output.trim_end(), "output")) }
+    if s.error is .Some(e) { parts.push("(error: ${short(e, 2000)})") }
+    if s.value is .Some(v) { if !v.is_null() { parts.push(cut_to(v.as_str() ?? v.encode(), "returned value")) } }
+    parts.push("[run_code: ${s.calls} ki() call(s)]")
+    std.text.join(parts, "\n\n")
+}

@@ -1,0 +1,206 @@
+/// Search in the documents: BM25 summed over the words of the question, the nearest vectors, and the two lists
+/// joined by rank. The same numbers as `knowledge-index-pg/bin/pg_docs.py` with `docs_fusion = sum`.
+namespace kib
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+priv const RRF: f64 = 60.0
+/// Below this share of the question's rare words the first keyword hit was found by a stray word.
+pub const ENOUGH: f64 = 0.46
+
+pub struct Hit { id: i64, score: f64 }
+
+/// Documents that hold a phrase, with its weighted count: path 1.5, title 4, text 1.
+priv fn holders(mut c: pg.Conn, p: Phrase, mine: Option<view Shelf>) -> Vec<Hit> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let out: Vec<Hit> = []
+    let n = p.tokens.len()
+    if n == 0 { return out }
+    let params: Vec<pg.Param> = []
+    let from = ""
+    for i in 0..n {
+        let a = params.len() + 1
+        let t = p.tokens[i]
+        params.push(text(t))
+        params.push(text(if p.prefix && i + 1 == n { after(t) } else { "$t\u{1}" }))
+        let range = "term >= $$$a::text COLLATE \"C\" AND term < $$${a + 1}::text COLLATE \"C\""
+        if n == 1 { from = "(SELECT doc_id, field, tf::float8 AS n FROM doc_postings WHERE $range) o"; break }
+        let one = "(SELECT doc_id, field, unnest(pos) AS x FROM doc_postings WHERE $range) p$i"
+        if i == 0 { from = one } else { from.push(" JOIN $one ON p$i.doc_id = p0.doc_id AND p$i.field = p0.field AND p$i.x = p0.x + $i") }
+    }
+    if n > 1 { from = "(SELECT p0.doc_id, p0.field, count(*)::float8 AS n FROM $from GROUP BY 1, 2) o" }
+    let r = ask(mut c, "SELECT doc_id, sum(n * CASE field WHEN 0 THEN 1.5::float8 WHEN 1 THEN 4.0::float8 ELSE 1.0::float8 END) FROM $from GROUP BY doc_id", params)?
+    for i in 0..r.len() {
+        let id = r.int(i, 0)
+        // a limited grantee's counts are made of its own documents
+        if mine is .Some(s) { if !s.docs.contains(id) { continue } }
+        out.push(Hit { id, score: r.num(i, 1) })
+    }
+    out
+}
+
+/// The first text after every text that starts with `t`.
+priv fn after(t: str) -> str {
+    let last: std.text.Char = 0
+    let at: u64 = 0
+    for (i, ch) in t.char_indices() { at = i; last = ch }
+    let out = t[0..at].clone()
+    std.text.push_char(mut out, std.text.Char(last + 1))
+    out
+}
+
+priv fn best(mut hits: Vec<Hit>, most: u64) {
+    hits.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.id.cmp(b.id) } })
+    hits.truncate(most)
+}
+
+pub struct Found { hits: Vec<Hit>, weak: bool, missing: Vec<str> }
+
+/// BM25 of every word, added up. `near`: the documents nearest by meaning, best first (empty = words only).
+pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], most: u64) -> Found needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let sum = std.Map.new<i64, f64>()
+    let held: Vec<(Vec<i64>, f64)> = []
+    let missing: Vec<str> = []
+    let size = s.docs.len().to_f64()
+    let words: Vec<str> = []
+    for t in terms { words.push(t.clone()) }
+    for t in terms {
+        let j = joined_number(t)
+        if !j.is_empty() && !words.contains(j) { words.push(j) }
+    }
+    for i in 0..words.len() {
+        let p = phrase_of(words[i])
+        let all = holders(mut c, p, if limited { .Some(s) } else { .None })?
+        let h = all.len().to_f64()
+        let raw = std.f64.ln((s.total - h + 0.5) / (h + 0.5))
+        let idf = if raw <= 0.0 { 0.000001 } else { raw }
+        let scored: Vec<Hit> = []
+        let ids: Vec<i64> = []
+        for d in all {
+            let .Some(doc) = s.docs.get_view(d.id) else { continue }
+            ids.push(d.id)
+            scored.push(Hit { id: d.id, score: idf * ((d.score * (K1 + 1.0)) / (d.score + K1 * (1.0 - B + B * doc.words / s.mean))) })
+        }
+        best(mut scored, 500)
+        for d in scored { sum.insert(d.id, (sum.get_cloned(d.id) ?? 0.0) + d.score) }
+        if i < terms.len() {
+            let gp = grade_phrase(words[i])
+            if gp != p {
+                ids = []
+                for d in holders(mut c, gp, .None)? { if s.docs.contains(d.id) { ids.push(d.id) } }
+            }
+            if ids.is_empty() { missing.push(words[i].clone()) }
+            held.push((ids, std.f64.ln((size + 1.0) / (ids.len().to_f64() + 0.5))))
+        }
+    }
+    let by_word: Vec<Hit> = []
+    for (id, score) in sum.entries() { by_word.push(Hit { id, score }) }
+    best(mut by_word, 20)
+    let cover = if by_word.is_empty() { 0.0 } else { coverage(held, by_word[0].id) }
+    let use_words = near.is_empty() || cover >= ENOUGH
+    let joined = std.Map.new<i64, f64>()
+    let order: Vec<i64> = []
+    if use_words { for i in 0..by_word.len() { order.push(by_word[i].id); joined.insert(by_word[i].id, 1.0 / (RRF + i.to_f64() + 1.0)) } }
+    for i in 0..near.len() {
+        if !joined.contains(near[i]) { order.push(near[i]) }
+        joined.insert(near[i], (joined.get_cloned(near[i]) ?? 0.0) + 1.0 / (RRF + i.to_f64() + 1.0))
+    }
+    let hits: Vec<Hit> = []
+    for id in order { hits.push(Hit { id, score: joined.get_cloned(id) ?? 0.0 }) }
+    hits.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    hits.truncate(most)
+    let first = if hits.is_empty() { 0.0 } else { coverage(held, hits[0].id) }
+    let weak = use_words && terms.len() > 2 && first < ENOUGH
+    if weak && cover >= ENOUGH && !near.is_empty() {
+        // the vectors pulled up a page that holds few of the words: the words alone answer better
+        by_word.truncate(most)
+        return Found { hits: by_word, weak: false, missing }
+    }
+    Found { hits, weak, missing }
+}
+
+/// The share of the question's rare words that one document holds.
+priv fn coverage(held: [(Vec<i64>, f64)], id: i64) -> f64 {
+    let all: f64 = 0.0
+    let got: f64 = 0.0
+    for (ids, w) in held {
+        if w <= 0.0 { continue }
+        all += w
+        if ids.contains(id) { got += w }
+    }
+    if all <= 0.0 { 1.0 } else { got / all }
+}
+
+/// The documents with the nearest pieces of text, best first. The vectors stay in the one shared table; a limited
+/// grantee's search is told beforehand which texts it may compare with.
+pub fn nearest(mut c: pg.Conn, s: Shelf, vector: str, model: str, most: u64) -> Vec<i64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let of = std.Map.new<str, Vec<i64>>()
+    for d in s.docs.values_view() { of.push_entry(d.hash.clone(), d.id) }
+    let hashes = of.keys()
+    let params: Vec<pg.Param> = [text(vector), text(model), text("${most * 3}")]
+    let filter = ""
+    if !s.whole { params.push(list(hashes)); filter = " AND hash = ANY($$4::text[])" }
+    let r = ask(mut c, "SELECT hash, (embedding <=> $$1::vector)::float8 AS dist FROM doc_chunks WHERE model = $$2$filter ORDER BY embedding <=> $$1::vector LIMIT $$3::int", params)?
+    let rows: Vec<Hit> = []
+    for i in 0..r.len() {
+        let .Some(ids) = of.get_view(r.s(i, 0)) else { continue }
+        for id in ids { rows.push(Hit { id, score: r.num(i, 1) }) }
+    }
+    rows.sort_by({ a, b => if a.score < b.score { .Less } else if a.score > b.score { .Greater } else { a.id.cmp(b.id) } })
+    let out: Vec<i64> = []
+    for h in rows { if !out.contains(h.id) && out.len() < most { out.push(h.id) } }
+    out
+}
+
+pub struct Spot { line: u64, section: str, lines: Vec<str> }
+
+/// The place in a document that holds most of the question's words: three lines and the heading above them.
+pub fn spot(body: str, terms: [str]) -> Spot {
+    let rows = std.text.lines(body)
+    if rows.is_empty() { return Spot { line: 1, section: "", lines: [] } }
+    let at: u64 = 0
+    let top: f64 = 0.0
+    let low: Vec<str> = []
+    for r in rows { low.push(fold(r)) }
+    let keys: Vec<str> = []
+    for t in terms { let f = fold(t); keys.push(if f.len() > 12 { cut(f, f.len() - 2) } else { f }) }
+    for i in 0..rows.len() {
+        let score: f64 = 0.0
+        for k in keys {
+            if low[i].contains(k) { score += 2.0 }
+            else if i + 1 < rows.len() && low[i + 1].contains(k) { score += 1.0 }
+            else if i + 2 < rows.len() && low[i + 2].contains(k) { score += 0.5 }
+        }
+        if score > top { top = score; at = i }
+    }
+    let section = ""
+    let k = at + 1
+    while k > 0 {
+        k -= 1
+        if rows[k].starts_with("#") { section = rows[k].clone(); break }
+    }
+    let out: Vec<str> = []
+    for i in at..std.num.min(at + 3, rows.len()) { if !rows[i].trim().is_empty() { out.push(short(rows[i], 300)) } }
+    Spot { line: at + 1, section, lines: out }
+}
+
+/// At most `n` bytes, on a character's edge.
+pub fn cut(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let k = n
+    while k > 0 && !s.is_char_boundary(k) { k -= 1 }
+    s[0..k].clone()
+}
+
+pub fn short(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { "${cut(s, n)}…" } }
+
+pub fn body_of(mut c: pg.Conn, hash: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT doc FROM doc_content WHERE hash = $$1", [text(hash)])?
+    if r.len() == 0 { "" } else { r.s(0, 0) }
+}
+
+test "the best place of a document is where its words stand" {
+    let s = spot("# One\n\ntext\n\n## Two\n\nhere the vector table lives\nend", ["vector", "table"])
+    assert s.line == 7
+    assert s.section == "## Two"
+    assert spot("", ["x"]).line == 1
+}

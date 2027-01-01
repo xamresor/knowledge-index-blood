@@ -1,0 +1,530 @@
+/// What a change touches: the symbols, who leans on them, the routes and the screens behind them, the documents and the notes.
+/// And what it takes away that a frontend still reads. After `bin/review.py` and the add-ons `api-breaking` and `co-change`
+/// of knowledge-index-pg.
+namespace kib
+
+pub struct Refused { why: str }
+
+/// A changed file and its changed lines; no lines = the whole file.
+pub struct Change { path: str, lines: Vec<i64> }
+
+priv const MAX_FILES: u64 = 1000
+priv const MAX_LINES: u64 = 200_000
+priv const LIST_MAX: u64 = 40
+
+priv fn side(raw: str) -> Option<str> {
+    let end = match (try raw.find("\t")) { .Ok(at) => at, .Err(_) => raw.len() }
+    let p = raw[0..end].trim()
+    if p.is_empty() || p == "/dev/null" { return .None }
+    .Some(if p.starts_with("a/") || p.starts_with("b/") { p[2..p.len()].clone() } else { p })
+}
+
+/// `12,3` -> (12, 3); `12` -> (12, 1).
+priv fn span(s: str) -> Option<(i64, i64)> {
+    let parts = s.split(",")
+    let .Ok(a) = try pg.decode_i64(parts[0]) else { return .None }
+    let n: i64 = 1
+    if parts.len() > 1 { let .Ok(k) = try pg.decode_i64(parts[1]) else { return .None }; n = k }
+    // no file has more lines; a made-up number must not overflow the count
+    if a < 0 || n < 0 || a > 100_000_000 || n > 100_000_000 { return .None }
+    .Some((a, n))
+}
+
+/// `@@ -1,3 +1,2 @@ ...` -> the old and the new span.
+priv fn hunk(line: str) -> Option<((i64, i64), (i64, i64))> {
+    if !line.starts_with("@@ -") { return .None }
+    let w = std.text.split_whitespace(line)
+    if w.len() < 4 || w[3] != "@@" || !w[2].starts_with("+") { return .None }
+    let .Some(a) = span(w[1][1..w[1].len()]) else { return .None }
+    let .Some(b) = span(w[2][1..w[2].len()]) else { return .None }
+    .Some((a, b))
+}
+
+/// Added lines count at their new number, removed ones at the place in the new file where they were; a deleted file keeps
+/// its old numbers.
+pub fn read_diff(text_: str) -> Vec<Change> fails { Refused } {
+    if text_.len() > 1_000_000 { fail Refused { why: "the diff is larger than 1 MB: pass 'files' instead" } }
+    let out: Vec<Change> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    let old_path: Option<str> = .None
+    let cur: Option<u64> = .None
+    let gone = false
+    let old_no: i64 = 0
+    let new_no: i64 = 0
+    let old_left: i64 = 0
+    let new_left: i64 = 0
+    let total: u64 = 0
+    for line in std.text.lines(text_) {
+        if line.starts_with("diff --git ") { cur = .None; old_path = .None; old_left = 0; new_left = 0; continue }
+        let outside = old_left <= 0 && new_left <= 0
+        if outside && line.starts_with("--- ") { old_path = side(line[4..line.len()]); continue }
+        if outside && line.starts_with("+++ ") {
+            let fresh = side(line[4..line.len()])
+            gone = fresh is .None
+            let path = match fresh { .Some(p) => Option<str>.Some(p), .None => old_path.clone() }
+            cur = .None
+            if path is .Some(p) {
+                if at.get_cloned(p) is .Some(k) { cur = .Some(k) } else {
+                    if out.len() == MAX_FILES { fail Refused { why: "the diff names more than $MAX_FILES files: pass fewer files" } }
+                    at.insert(p.clone(), out.len())
+                    cur = .Some(out.len())
+                    out.push(Change { path: p.clone(), lines: [] })
+                }
+            }
+            continue
+        }
+        if hunk(line) is .Some(h) { old_no = h.0.0; old_left = h.0.1; new_no = h.1.0; new_left = h.1.1; continue }
+        let .Some(k) = cur else { continue }
+        if line.is_empty() {
+            if old_left > 0 && new_left > 0 { new_no += 1; old_no += 1; old_left -= 1; new_left -= 1 }
+            continue
+        }
+        let tag_ = line.byte(0)
+        if tag_ == '+' { out[k].lines.push(new_no); new_no += 1; new_left -= 1; total += 1 }
+        else if tag_ == '-' { out[k].lines.push(if gone { old_no } else { new_no }); old_no += 1; old_left -= 1; total += 1 }
+        else if tag_ == ' ' { new_no += 1; old_no += 1; old_left -= 1; new_left -= 1 }
+        if total > MAX_LINES { fail Refused { why: "the diff changes more than $MAX_LINES lines: pass 'files' instead" } }
+    }
+    for k in 0..out.len() { out[k].lines.sort(); out[k].lines.dedup() }
+    out
+}
+
+/// `app/X.php`, `app/Y.php:10-20,31`.
+pub fn read_files(items: [str]) -> Vec<Change> fails { Refused } {
+    if items.len() > MAX_FILES { fail Refused { why: "at most $MAX_FILES files" } }
+    let out: Vec<Change> = []
+    let total: i64 = 0
+    for item in items {
+        let end = match (try item.find(":")) { .Ok(at) => at, .Err(_) => item.len() }
+        let path = item[0..end].trim()
+        if path.is_empty() { continue }
+        let lines: Vec<i64> = []
+        if end < item.len() {
+            let spec_ = item[end + 1..item.len()].clone()
+            for part in spec_.split(",") {
+                let ends_ = part.split("-")
+                let .Ok(lo) = try pg.decode_i64(ends_[0].trim()) else { continue }
+                let hi = if ends_.len() > 1 { pg.decode_i64(ends_[1].trim()) ?? lo } else { lo }
+                if lo < 0 || lo > 100_000_000 { continue }
+                hi = std.num.min(hi, lo + 5000)
+                total += std.num.max(0, hi - lo + 1)
+                if total > 200_000 { fail Refused { why: "at most $MAX_LINES changed lines in all: name whole files (no lines) or fewer ranges" } }
+                for n in lo..hi + 1 { lines.push(n) }
+            }
+        }
+        let known = false
+        for k in 0..out.len() { if out[k].path == path { known = true; for n in lines { out[k].lines.push(n) } } }
+        if !known { out.push(Change { path, lines }) }
+    }
+    for k in 0..out.len() { out[k].lines.sort(); out[k].lines.dedup() }
+    out
+}
+
+priv struct Felt { at: u64, deep: u64, rel: u8, via: u64 }
+
+pub fn review(x: Graph, seen: [bool], routes_: [Contract], changes: [Change], only: [str]) -> str {
+    let n_all = x.nodes.len()
+    // the places of each file, and the files by the end of their path
+    let by_file: std.Map<str, Vec<u64>> = std.Map.new()
+    let keys_of: std.Map<str, Vec<str>> = std.Map.new()
+    let deep: u64 = 0
+    for i in 0..n_all {
+        let n = x.nodes[i]
+        if !seen[i] || n.src == 0 || (only.len() > 0 && !has(only, n.project)) { continue }
+        let f = x.src(i).to_owned()
+        let key = "${n.project}:$f"
+        if !by_file.contains(key) { deep = std.num.max(deep, f.split("/").len()); keys_of.push_entry(f, key.clone()) }
+        by_file.push_entry(key, i)
+    }
+    let why: Vec<u8> = Vec.filled(n_all, 0u8)     // 1 = changed lines, 2 = the file changed
+    let changed: Vec<u64> = []
+    let missing: Vec<str> = []
+    for ch in changes {
+        let parts = ch.path.split("/")
+        let keys: Vec<str> = []
+        for i in (if parts.len() > deep { parts.len() - deep } else { 0 })..parts.len() {
+            if keys_of.get_cloned(std.text.join(parts[i..parts.len()].to_vec(), "/")) is .Some(k) { keys = k; break }
+        }
+        if keys.is_empty() { missing.push(ch.path.clone()); continue }
+        keys.sort()
+        for key in keys {
+            let syms: Vec<u64> = []
+            for i in by_file.get_cloned(key) ?? [] { if is_symbol(x.nodes[i].kind) { syms.push(i) } }
+            if ch.lines.is_empty() {
+                for i in syms { if is_container(x.nodes[i].kind) && why[i] == 0 { why[i] = 2; changed.push(i) } }
+                continue
+            }
+            let placed: Vec<u64> = []
+            for i in syms { if x.nodes[i].line > 0 { placed.push(i) } }
+            placed.sort_by({ a, b => if x.nodes[a].line != x.nodes[b].line { x.nodes[a].line.cmp(x.nodes[b].line) } else { a.cmp(b) } })
+            // a changed line belongs to the last symbol that starts at or before it; both lists are in order
+            let k: u64 = 0
+            for l in ch.lines {
+                while k < placed.len() && x.nodes[placed[k]].line.to_i64() <= l { k += 1 }
+                if k > 0 && why[placed[k - 1]] == 0 { why[placed[k - 1]] = 1; changed.push(placed[k - 1]) }
+            }
+        }
+    }
+    let (back, held) = leaning(x, seen)
+    let seed: Vec<bool> = Vec.filled(n_all, false)
+    let front: Vec<Felt> = []
+    for i in changed { if !seed[i] { seed[i] = true; front.push(Felt { at: i, deep: 0, rel: 0, via: i }) } }
+    for i in changed {
+        if why[i] != 2 { continue }
+        // a changed class reaches its callers through its methods too
+        for t in held.of(i) { let m = t.to.to_u64(); if !seed[m] && is_symbol(x.nodes[m].kind) { seed[m] = true; front.push(Felt { at: m, deep: 0, rel: 0, via: m }) } }
+    }
+    let starts = front.len()
+    let hit: Vec<bool> = seed.clone()
+    let q: u64 = 0
+    while q < front.len() {
+        let at = front[q].at
+        let d = front[q].deep
+        q += 1
+        if d >= 2 { continue }
+        for t in back.of(at) { let s = t.to.to_u64(); if !hit[s] { hit[s] = true; front.push(Felt { at: s, deep: d + 1, rel: t.rel, via: at }) } }
+    }
+    let out = "## Review context\n\nChanged: ${changes.len()} file(s), ${changed.len()} symbol(s) in the graph."
+
+    // a route is touched when its method or its controller is among those places; true = changed itself
+    let methods: std.Map<str, bool> = std.Map.new()
+    for k in 0..front.len() {
+        let n = x.nodes[front[k].at]
+        let full = x.src(front[k].at).to_owned()
+        let file = last_of(full, "/")
+        let stem_ = match (try file.find(".")) { .Ok(at) => file[0..at].clone(), .Err(_) => file }
+        let keys: Vec<str> = ["${n.project}|$stem_|${std.text.trim_matches(n.label, ".").replace("()", "")}"]
+        if is_container(n.kind) { keys.push("${n.project}|${n.label}|") }
+        for key in keys { let yes = (methods.get_cloned(key) ?? false) || k < starts; methods.insert(key.clone(), yes) }
+    }
+    let touched: Vec<str> = []
+    for r in routes_ {
+        let cls = class_of(r.action)
+        if cls.is_empty() { continue }
+        let meth = if r.action.contains("@") { last_of(r.action, "@") } else { "" }
+        let a = methods.get_cloned("${r.project}|$cls|")
+        let b = if meth.is_empty() { Option<bool>.None } else { methods.get_cloned("${r.project}|$cls|$meth") }
+        if a is .None && b is .None { continue }
+        let from: Vec<str> = []
+        for i in 0..std.num.min(r.callers.len(), 8) { from.push("${r.callers[i].repo} ${r.callers[i].at}") }
+        touched.push("- ${r.method} /${r.uri}  → ${last_of(r.action, "\\")}  [${if (a ?? false) || (b ?? false) { "changed" } else { "depends on the change" }}]\n  called from: ${if from.is_empty() { "no frontend call site found" } else { std.text.join(from, "; ") }}${if r.callers.len() > 8 { " (+${r.callers.len() - 8})" } else { "" }}")
+    }
+    if !touched.is_empty() {
+        out.push("\n\n### HTTP routes touched (${touched.len()})")
+        for i in 0..std.num.min(touched.len(), LIST_MAX) { out.push("\n${touched[i]}") }
+        if touched.len() > LIST_MAX { out.push("\n- … +${touched.len() - LIST_MAX} more") }
+    }
+
+    if front.len() > starts {
+        let count: std.Map<str, u64> = std.Map.new()
+        for i in changed { let p = x.nodes[i].project.clone(); let n = (count.get_cloned(p) ?? 0) + 1; count.insert(p, n) }
+        let home = ""
+        let most: u64 = 0
+        for (p, k) in count.entries() { if k > most { most = k; home = p.clone() } }
+        let rows: Vec<u64> = []
+        let cross: u64 = 0
+        for k in starts..front.len() {
+            let n = x.nodes[front[k].at]
+            if !count.contains(n.project) { cross += 1 }
+            // a file next to its own class says the same twice; a file of another project is a screen, and wanted
+            if n.kind != "file" || n.project != home { rows.push(k) }
+        }
+        rows.sort_by({ a, b =>
+            let m = x.nodes[front[a].at]
+            let n = x.nodes[front[b].at]
+            if front[a].deep != front[b].deep { front[a].deep.cmp(front[b].deep) }
+            else if (m.project == home) != (n.project == home) { if n.project == home { std.Ordering.Less } else { std.Ordering.Greater } }
+            else if m.project != n.project { m.project.cmp(n.project) }
+            else if m.label != n.label { m.label.cmp(n.label) } else { a.cmp(b) }
+        })
+        out.push("\n\n### Depends on the change (${front.len() - starts}, $cross in other projects)")
+        for i in 0..std.num.min(rows.len(), LIST_MAX) {
+            let f = rows[i]
+            out.push("\n- ${x.nodes[front[f].at].project}:${x.nodes[front[f].at].label}  (${x.place(front[f].at)}) — ${rel_name(front[f].rel)} ${x.nodes[front[f].via].label}${if front[f].deep > 1 { ", ${front[f].deep} steps" } else { "" }}")
+        }
+        if rows.len() > LIST_MAX { out.push("\n- … +${rows.len() - LIST_MAX} more (graph_affected on a symbol lists them all)") }
+    }
+
+    let told: std.Map<str, Vec<str>> = std.Map.new()
+    let notes: Vec<str> = []
+    for e in x.edges {
+        let a = e.s.to_u64()
+        let b = e.t.to_u64()
+        if !seen[a] || !seen[b] { continue }
+        if is_doc_link(e.rel) {
+            let d = if x.nodes[a].kind == "doc" { a } else { b }
+            let s = if d == a { b } else { a }
+            if x.nodes[d].kind != "doc" || !seed[s] { continue }
+            let key = "${x.nodes[d].project}:${if x.nodes[d].src == 0 { x.nodes[d].label.clone() } else { x.src(d).to_owned() }}"
+            if !has(told.get_cloned(key) ?? [], x.nodes[s].label) { told.push_entry(key, x.nodes[s].label.clone()) }
+        } else if e.rel == RATIONALE {
+            let r = if x.nodes[a].kind == "rationale" || x.nodes[b].kind != "rationale" { a } else { b }
+            let s = if r == a { b } else { a }
+            if seed[s] { notes.push("- ${x.nodes[s].label}: ${short(x.nodes[r].label, 200)}") }
+        }
+    }
+    if told.len() > 0 {
+        let rows: Vec<str> = []
+        for (path, syms) in told.entries() { let few = syms.clone(); few.sort(); few.truncate(5); rows.push("- $path  (names ${std.text.join(few, ", ")})") }
+        rows.sort()
+        out.push("\n\n### Docs that describe the changed code (${rows.len()}): check they still hold")
+        for i in 0..std.num.min(rows.len(), LIST_MAX) { out.push("\n${rows[i]}") }
+        if rows.len() > LIST_MAX { out.push("\n- … +${rows.len() - LIST_MAX} more") }
+    }
+    if !notes.is_empty() {
+        out.push("\n\n### Notes in the code next to the change (${notes.len()}): read before merging")
+        for i in 0..std.num.min(notes.len(), LIST_MAX) { out.push("\n${notes[i]}") }
+        if notes.len() > LIST_MAX { out.push("\n- … +${notes.len() - LIST_MAX} more") }
+    }
+    if !changed.is_empty() {
+        let per: std.Map<str, Vec<u64>> = std.Map.new()
+        for i in changed { per.push_entry("${x.nodes[i].project}:${x.src(i)}", i) }
+        let files: Vec<str> = []
+        for (f, _) in per.entries() { files.push(f.clone()) }
+        files.sort()
+        out.push("\n\n### Changed symbols (${changed.len()} in ${files.len()} files)")
+        for k in 0..std.num.min(files.len(), LIST_MAX) {
+            let mine = per.get_cloned(files[k]) ?? []
+            mine.sort_by({ a, b => x.nodes[a].line.cmp(x.nodes[b].line) })
+            let names: Vec<str> = []
+            for i in 0..std.num.min(mine.len(), 8) { names.push(x.nodes[mine[i]].label.clone()) }
+            out.push("\n- ${files[k]}: ${std.text.join(names, ", ")}${if mine.len() > 8 { " +${mine.len() - 8}" } else { "" }}")
+        }
+        if files.len() > LIST_MAX { out.push("\n- … +${files.len() - LIST_MAX} more files") }
+    }
+    if !missing.is_empty() {
+        out.push("\n\n### Not in the graph (${missing.len()}): new files, tests, or outside the indexed code you may see")
+        for i in 0..std.num.min(missing.len(), LIST_MAX) { out.push("\n- ${missing[i]}") }
+        if missing.len() > LIST_MAX { out.push("\n- … +${missing.len() - LIST_MAX} more") }
+    }
+    if changed.is_empty() && missing.is_empty() { out.push("\n\n(no changed symbols found)") }
+    out.push("\n\nTrust: symbols come from the graph's start lines; http_request, eloquent and doc links are matched by name.")
+    out
+}
+
+// -------------------------------------------------------------------------------- what a frontend still reads
+
+/// Words too common to tell anything: half of every response holds them.
+priv const COMMON_KEYS: str = " id data type name status message errors created_at updated_at required nullable string integer boolean array sometimes date numeric email "
+
+/// A changed line `- 'deposit_due' => ...` -> `deposit_due`.
+priv fn key_of(line: str) -> Option<str> {
+    let t = line[1..line.len()].trim()
+    if t.len() < 3 { return .None }
+    let b: [u8] = t
+    if b[0] != '\'' && b[0] != '"' { return .None }
+    let i: u64 = 1
+    while i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '_' || b[i] == '.') { i += 1 }
+    if i == 1 || i >= b.len() || std.text.is_ascii_digit(b[1]) || b[1] == '.' || (b[i] != '\'' && b[i] != '"') { return .None }
+    let rest = t[i + 1..t.len()].trim()
+    if !(rest.starts_with("=>") || rest.starts_with(",") || rest.starts_with("]")) { return .None }
+    let name = t[1..i].clone()
+    .Some(name.split(".")[0].clone())
+}
+
+/// A changed line with `Route::get('users/{id}'` -> (`GET`, `users/{id}`).
+priv fn route_line(line: str) -> Option<(str, str)> {
+    let .Ok(at) = try line.find("Route::") else { return .None }
+    let rest = line[at + 7..line.len()].clone()
+    let .Ok(open_) = try rest.find("(") else { return .None }
+    let verb = std.text.upper(rest[0..open_])
+    if !" GET POST PUT PATCH DELETE MATCH ANY ".contains(" $verb ") { return .None }
+    let arg = rest[open_ + 1..rest.len()].trim()
+    if arg.is_empty() || (arg.byte(0) != '\'' && arg.byte(0) != '"') { return .None }
+    let tail = arg[1..arg.len()].clone()
+    let .Ok(end) = try tail.find(arg[0..1]) else { return .None }
+    let uri = tail[0..end].clone()
+    .Some((verb, std.text.trim_matches(uri, "/").clone()))
+}
+
+priv fn backend_file(path: str) -> bool {
+    if !path.ends_with(".php") { return false }
+    for p in ["Http/Resources", "Http/Requests", "Http/Controllers", "Models", "Transformers", "Serializer"] { if path.contains(p) { return true } }
+    false
+}
+
+pub fn breaking(mut c: pg.Conn, g: Grantee, diff: str, most: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, Refused } {
+    if diff.len() > 1_000_000 { fail Refused { why: "the diff is larger than 1 MB: send the backend files only" } }
+    let gone: std.Map<str, Vec<str>> = std.Map.new()
+    let added: Vec<str> = []
+    let routes_out: Vec<(str, str)> = []
+    let routes_in: Vec<str> = []
+    let path = ""
+    for line in std.text.lines(diff) {
+        if line.starts_with("+++ ") || line.starts_with("--- ") { if side(line[4..line.len()]) is .Some(p) { path = p }; continue }
+        if line.is_empty() || line.starts_with("@@") || (line.byte(0) != '-' && line.byte(0) != '+') { continue }
+        let out_ = line.byte(0) == '-'
+        if path.contains("routes/") { if route_line(line) is .Some(r) { if out_ { routes_out.push(r) } else { routes_in.push("${r.0} ${r.1}") }; continue } }
+        if !backend_file(path) { continue }
+        let .Some(key) = key_of(line) else { continue }
+        if !out_ { added.push(key) } else if !has(gone.get_cloned(key) ?? [], path) { gone.push_entry(key, path.clone()) }
+    }
+    let all = routes_of(mut c, g)?
+    let fronts: Vec<str> = []
+    for r in all { for s in r.callers { if !has(fronts, s.repo) { fronts.push(s.repo.clone()) } } }
+    fronts.sort()
+    let keys: Vec<str> = []
+    for (k, _) in gone.entries() { if !has(added, k) && !COMMON_KEYS.contains(" $k ") && k.len() > 2 { keys.push(k.clone()) } }
+    keys.sort()
+    let found: Vec<str> = []
+    for key in keys {
+        let rx = "(\\.|\\?\\.|\\[['\"]|['\"])$key(\\y|['\"])"
+        let r = ask(mut c, "SELECT f.project, f.path, x.n, left(x.line, 200) FROM code_files f CROSS JOIN LATERAL regexp_split_to_table(f.content, E'\\n') WITH ORDINALITY AS x(line, n) WHERE f.project = ANY ($$1::text[]) AND f.path ~ '\\.(tsx?|jsx?|vue)$$' AND f.content ~ $$2 AND x.line ~ $$2 ORDER BY f.project, f.path COLLATE \"C\", x.n LIMIT 1000", [list(fronts), text(rx)])?
+        let rows: Vec<str> = []
+        for i in 0..r.len() { if g.sees(r.s(i, 0), r.s(i, 1)) { rows.push("    ${r.s(i, 0)}:${r.s(i, 1)}:${r.s(i, 2)}: ${r.s(i, 3).trim()}") } }
+        if rows.is_empty() { continue }
+        let files: Vec<str> = []
+        for f in gone.get_cloned(key) ?? [] { files.push(last_of(f, "/")) }
+        files.sort()
+        let part = "- field `$key` removed in ${std.text.join(files, ", ")}; still read by the frontend:"
+        for i in 0..std.num.min(rows.len(), most) { part.push("\n${rows[i]}") }
+        if rows.len() > most { part.push("\n    … +${rows.len() - most} more lines") }
+        found.push(part)
+    }
+    for r in routes_out {
+        if has(routes_in, "${r.0} ${r.1}") { continue }
+        let from: Vec<str> = []
+        for k in all { if k.uri.contains(r.1) && (r.0 == "ANY" || r.0 == "MATCH" || k.method.contains(r.0)) { for s in k.callers { from.push("${s.repo} ${s.at}") } } }
+        from.truncate(most)
+        found.push("- route ${r.0} /${r.1} removed or changed; ${if from.is_empty() { "no frontend call site found in the index" } else { "called from: ${std.text.join(from, "; ")}" }}")
+    }
+    let names = if fronts.is_empty() { "none" } else { std.text.join(fronts, ", ") }
+    if found.is_empty() { return "(no breaking use found: ${keys.len()} removed field(s), ${routes_out.len()} removed route(s), frontends searched: $names)" }
+    "Possible breaking changes for the frontends ($names). Field names are matched as text: a field of another object with the same name shows up too.\n${std.text.join(found, "\n")}"
+}
+
+// ------------------------------------------------------------------------------------- files that change together
+
+/// `n` commits held both; `part`: of the changes of the rarer file.
+priv struct Pair { a: str, b: str, n: i64, part: f64 }
+priv struct History { since: str, pairs: Vec<Pair>, changes: std.Map<str, i64> }
+
+priv fn may_see(g: Grantee, key: str) -> bool {
+    let .Ok(at) = try key.find(":") else { return false }
+    g.sees(key[0..at], key[at + 1..key.len()])
+}
+
+/// The build writes the pairs from the git history into one file.
+priv fn history(g: Grantee, path: str) -> History needs { std.sys.Fs } fails { Refused } {
+    let none = Refused { why: "no history here: the server was given no cochange.json (KI_COCHANGE), or the build has not written it yet" }
+    if path.is_empty() { fail none }
+    let .Ok(raw) = try std.sys.Fs.read(path) else { fail none }
+    let .Ok(v) = try std.json.Value.parse_bytes(raw) else { fail none }
+    let h = History { since: "", pairs: [], changes: std.Map.new() }
+    if v.get_view("since") is .Some(s) { h.since = (s.as_str() ?? "").replace(".", " ") }
+    if v.get_view("pairs") is .Some(ps) {
+        for i in 0..ps.len() {
+            let .Some(p) = ps.at_view(i) else { continue }
+            if p.len() < 4 { continue }
+            let a = match p.at_view(0) { .Some(s) => s.as_str() ?? "", .None => "" }
+            let b = match p.at_view(1) { .Some(s) => s.as_str() ?? "", .None => "" }
+            if !may_see(g, a) || !may_see(g, b) { continue }
+            h.pairs.push(Pair { a, b, n: match p.at_view(2) { .Some(k) => k.as_i64() ?? 0, .None => 0 }, part: match p.at_view(3) { .Some(k) => k.as_f64() ?? 0.0, .None => 0.0 } })
+        }
+    }
+    if v.get_view("changes") is .Some(all) {
+        if all is .Object { keys, values } { for i in 0..keys.len() { if may_see(g, keys[i]) { h.changes.insert(keys[i].clone(), values[i].as_i64() ?? 0) } } }
+    }
+    h
+}
+
+priv fn percent(part: f64) -> u64 { (part * 100.0 + 0.001).to_u64() }
+
+/// Does the history's `project:path` end with what was asked?
+priv fn named(key: str, asked: str, only: [str]) -> bool {
+    let at = key.find(":") ?? 0
+    (key == asked || key[at + 1..key.len()].ends_with(asked)) && (only.len() == 0 || has(only, key[0..at]))
+}
+
+priv fn in_change(key: str, changes: [Change]) -> bool {
+    let path = key[(key.find(":") ?? 0) + 1..key.len()].clone()
+    for ch in changes { if ch.path == path || ch.path == key || ch.path.ends_with("/$path") { return true } }
+    false
+}
+
+pub fn together(g: Grantee, store: str, file: str, only: [str], most: u64) -> str needs { std.sys.Fs } fails { Refused } {
+    let h = history(g, store)?
+    let asked = file.trim()
+    while asked.starts_with("./") || asked.starts_with("/") { asked = asked[1..asked.len()].clone(); if asked.starts_with("/") { asked = asked[1..asked.len()].clone() } }
+    if asked.is_empty() { fail Refused { why: "'file' is empty" } }
+    let keys: Vec<str> = []
+    for p in h.pairs { for k in [p.a.clone(), p.b.clone()] { if named(k, asked, only) && !has(keys, k) { keys.push(k.clone()) } } }
+    if keys.is_empty() {
+        for (k, n) in h.changes.entries() { if named(k, asked, only) { return "$k changed in $n commits in the last ${h.since}, but no other file changes with it in at least 40% of those commits" } }
+        return "(no file ending with '$asked' in the git history of the indexed code you may see)"
+    }
+    keys.sort()
+    if keys.len() > 1 { keys.truncate(20); return "Several files match; pass a longer path:\n- ${std.text.join(keys, "\n- ")}" }
+    let key = keys[0].clone()
+    let rows: Vec<Pair> = []
+    for p in h.pairs { if p.a == key { rows.push(p.clone()) } else if p.b == key { rows.push(Pair { a: p.b.clone(), b: p.a.clone(), n: p.n, part: p.part }) } }
+    rows.sort_by({ a, b => if a.n != b.n { b.n.cmp(a.n) } else { a.b.cmp(b.b) } })
+    let out = "$key: changed in ${h.changes.get_cloned(key) ?? 0} commits in the last ${h.since}"
+    for i in 0..std.num.min(rows.len(), most) {
+        let other = rows[i].b.find(":") ?? 0
+        let mine = key.find(":") ?? 0
+        out.push("\n- ${rows[i].b}  together ${rows[i].n}x (${percent(rows[i].part)}% of the rarer file's changes)${if rows[i].b[0..other] != key[0..mine] { "  [other project]" } else { "" }}")
+    }
+    if rows.len() > most { out.push("\n(+${rows.len() - most} more: raise 'limit')") }
+    out
+}
+
+pub fn gaps(g: Grantee, store: str, changes: [Change]) -> str needs { std.sys.Fs } fails { Refused } {
+    let h = history(g, store)?
+    let known: std.Map<str, bool> = std.Map.new()
+    for p in h.pairs { for k in [p.a.clone(), p.b.clone()] { if !known.contains(k) { let yes = in_change(k, changes); known.insert(k.clone(), yes) } } }
+    let miss: std.Map<str, Vec<Pair>> = std.Map.new()
+    for p in h.pairs {
+        let a = known.get_cloned(p.a) ?? false
+        let b = known.get_cloned(p.b) ?? false
+        if a && !b { miss.push_entry(p.b.clone(), p.clone()) }
+        if b && !a { miss.push_entry(p.a.clone(), Pair { a: p.b.clone(), b: p.a.clone(), n: p.n, part: p.part }) }
+    }
+    if miss.len() == 0 { return "(nothing that usually changes with these files is missing)" }
+    let rows: Vec<(i64, str)> = []
+    for (f, with) in miss.entries() {
+        let n: i64 = 0
+        let part: f64 = 0.0
+        let names: Vec<str> = []
+        for p in with { n = std.num.max(n, p.n); part = std.f64.max(part, p.part); if names.len() < 3 { names.push(last_of(p.a, "/")) } }
+        rows.push((n, "- $f  (with ${std.text.join(names, ", ")}; ${n}x, ${percent(part)}%)"))
+    }
+    rows.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    let out = "Usually changed together with this diff, but not in it:"
+    for i in 0..std.num.min(rows.len(), 25) { out.push("\n${rows[i].1}") }
+    if rows.len() > 25 { out.push("\n… +${rows.len() - 25} more") }
+    out
+}
+
+test "a diff gives the changed lines of each file" {
+    let d = "diff --git a/x.php b/x.php\n--- a/x.php\n+++ b/x.php\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n d\ndiff --git a/old b/old\n--- a/old\n+++ /dev/null\n@@ -4,2 +0,0 @@\n-x\n--- y\n"
+    let .Ok(c) = try read_diff(d) else { assert false; return }
+    assert c.len() == 2
+    assert c[0].path == "x.php" && c[0].lines == [2]
+    assert c[1].path == "old" && c[1].lines == [4, 5]
+}
+
+test "made-up numbers do no harm" {
+    for h in ["@@ -9223372036854775807,9223372036854775807 +9223372036854775807,2 @@", "@@ --5 +1 @@", "@@ -1,2 +99999999999999999999 @@"] {
+        let .Ok(c) = try read_diff("--- a/x\n+++ b/x\n$h\n+b\n-c\n") else { assert false; return }
+        assert c.len() == 1
+    }
+    let .Ok(c) = try read_files(["a:5-3", "b:9223372036854775807", "c:-4", "d:1-", "e:5--3"]) else { assert false; return }
+    assert c.len() == 5 && c[0].lines.is_empty() && c[3].lines == [1]
+}
+
+test "files with lines, and too many of them" {
+    let .Ok(c) = try read_files(["a.php", "b.php:3-5,9", "b.php:5"]) else { assert false; return }
+    assert c.len() == 2 && c[0].lines.is_empty()
+    assert c[1].lines == [3, 4, 5, 9]
+    let many: Vec<str> = []
+    for i in 0..1001 { many.push("f$i") }
+    assert (try read_files(many)) is .Err(_)
+}
+
+test "keys and routes a diff takes away" {
+    assert key_of("-   'deposit_due' => $$x,") is .Some("deposit_due")
+    assert key_of("-   'a.b' => 1") is .Some("a")
+    assert key_of("-   $$x = 'deposit';") is .None
+    assert route_line("-Route::get('/users/{id}', [A::class])") is .Some(r) && r.0 == "GET" && r.1 == "users/{id}"
+}

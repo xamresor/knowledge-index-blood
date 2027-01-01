@@ -1,0 +1,60 @@
+/// A long answer comes in pages. A cursor holds the question itself, not a place in the server's memory: the next
+/// page is made anew with the caller's own rights, so a cursor opens nothing and never runs out.
+namespace kib
+
+@derive(std.Json)
+pub struct Mark { tool: str, args: str, page: i64, size: i64, sum: str }
+
+pub fn sum_of(t: str) -> str { std.enc.hex_str(std.crypto.sha256(t))[0..12].clone() }
+
+pub fn write_mark(m: Mark) -> str { std.enc.base64_str(std.json.encode(m), std.enc.Base64.UrlNoPad) }
+
+pub fn read_mark(s: str) -> Option<Mark> {
+    let .Ok(raw) = try std.enc.base64_decode_vec(s.trim(), std.enc.Base64.UrlNoPad) else { return .None }
+    let .Ok(t) = try std.text.from_utf8_slice(raw) else { return .None }
+    match (try std.json.decode<Mark>(t)) { .Ok(m) => .Some(m), .Err(_) => .None }
+}
+
+/// The text in pieces of at most `size` characters, cut at the end of a line where one is near. Joined again they
+/// are the text.
+pub fn pages_of(t: str, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < t.len() {
+        let n: u64 = 0
+        let end = t.len()
+        let line_end: u64 = 0
+        for (i, c) in t[from..t.len()].char_indices() {
+            if n == size { end = from + i; break }
+            n += 1
+            if c == '\n' && n > size / 3 { line_end = from + i + 1 }
+        }
+        if end < t.len() && line_end > 0 { end = line_end }
+        out.push(t[from..end].clone())
+        from = end
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+test "pages put together are the text, and no page is too long" {
+    let t = "строка один\nline two\n\nтретья 😀 строка без конца и края, длинная\nend"
+    for size in 1..80 {
+        let all = ""
+        for p in pages_of(t, size) {
+            all.push(p)
+            let n: u64 = 0
+            for _ in p.chars() { n += 1 }
+            assert n <= size && n > 0
+        }
+        assert all == t
+    }
+    assert pages_of("", 5).len() == 1
+}
+
+test "a cursor is read back, and a made-up one is refused" {
+    let s = write_mark(Mark { tool: "grep", args: "{\"pattern\":\"ū\"}", page: 2, size: 900, sum: "ab" })
+    assert read_mark(s) is .Some(m) && m.page == 2 && m.args == "{\"pattern\":\"ū\"}"
+    assert read_mark("abc") is .None
+    assert read_mark("") is .None
+}

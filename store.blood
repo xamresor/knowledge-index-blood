@@ -1,0 +1,97 @@
+/// Questions to the index in Postgres: the same tables the Python build writes. Read only.
+namespace kib
+
+pub struct Rows { r: pg.QueryResult }
+
+pub fn Rows.len(t: Rows) -> u64 { t.r.rows.len() }
+
+/// One cell as text; NULL is an empty string.
+pub fn Rows.s(t: Rows, row: u64, col: u64) -> str {
+    match t.r.rows[row][col] {
+        .Some(b) => std.text.from_utf8_slice(b) ?? ""
+        .None => ""
+    }
+}
+
+pub fn Rows.int(t: Rows, row: u64, col: u64) -> i64 { pg.decode_i64(t.s(row, col)) ?? 0 }
+pub fn Rows.num(t: Rows, row: u64, col: u64) -> f64 { pg.decode_f64(t.s(row, col)) ?? 0.0 }
+
+pub fn ask(mut c: pg.Conn, sql: str, params: [pg.Param]) -> Rows needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    Rows { r: c.query(sql, params, 0, .None)? }
+}
+
+pub fn list(items: [str]) -> pg.Param {
+    let out: Vec<Option<str>> = []
+    for x in items { out.push(.Some(x.clone())) }
+    pg.Param.text(pg.encode_text_array(out))
+}
+
+pub fn ints(items: [i64]) -> pg.Param { pg.Param.text(pg.encode_int_array(items)) }
+pub fn text(s: str) -> pg.Param { pg.Param.text(s) }
+
+/// The number of the published graph; every answer about the code reads that one.
+pub fn build_of(mut c: pg.Conn) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT value FROM meta WHERE key = 'graph_build'", [])?
+    if r.len() == 0 { 0 } else { r.int(0, 0) }
+}
+
+// -------------------------------------------------------------------------------- documents of a grantee
+
+pub struct Doc { id: i64, project: str, path: str, title: str, hash: str, words: f64 }
+
+/// The documents one grantee may read, by id, and the numbers the keyword ranking needs.
+pub struct Shelf {
+    docs: std.Map<i64, Doc>
+    /// How many documents the word statistics count, and their mean length.
+    total: f64
+    mean: f64
+    /// The caller sees the whole index: the database need not be told which documents to look at.
+    whole: bool
+}
+
+pub fn project_of(collection: str) -> Option<str> {
+    if collection.starts_with("ki-") { .Some(collection[3..collection.len()].clone()) } else { .None }
+}
+
+/// `only`: the projects the question names, empty = all. A limited grantee's numbers count its own documents
+/// only, so a score tells nothing about the hidden ones.
+pub fn shelf(mut c: pg.Conn, g: Grantee, only: [str]) -> Shelf needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT d.id, d.collection, d.path, d.title, d.hash, coalesce(l.ntok, 0) FROM doc_documents d LEFT JOIN doc_lengths l ON l.doc_id = d.id WHERE d.active ORDER BY d.id", [])?
+    let docs = std.Map.with_capacity<i64, Doc>(r.len())
+    let total: f64 = 0.0
+    let words: f64 = 0.0
+    for i in 0..r.len() {
+        let n = r.num(i, 5)
+        if g.all { total += 1.0; words += n }
+        let .Some(project) = project_of(r.s(i, 1)) else { continue }
+        let path = r.s(i, 2)
+        if !g.sees(project, path) { continue }
+        if !g.all { total += 1.0; words += n }
+        if only.len() > 0 && !has(only, project) { continue }
+        docs.insert(r.int(i, 0), Doc { id: r.int(i, 0), project, path, title: r.s(i, 3), hash: r.s(i, 4), words: n })
+    }
+    Shelf { docs: docs, total, mean: if total > 0.0 { words / total } else { 1.0 }, whole: g.all && only.len() == 0 }
+}
+
+/// The ids a limited grantee may see, over all its projects: what the word counts run over.
+pub fn Shelf.ids(s: Shelf) -> Vec<i64> { s.docs.keys() }
+
+pub fn has(items: [str], x: str) -> bool {
+    for i in items { if i == x { return true } }
+    false
+}
+
+/// Exact search and reading need the text of the code, which the build puts into the database only when its add-on `code-grep` is on.
+/// Without it an empty answer would look like "there is no such text".
+pub const NO_CODE_TEXT: str = "(this index holds no text of the code: on the server of the build run `ki addon on code-grep`, then `ki build`; until then only documents, the graph and the routes can be searched)"
+
+pub fn no_code_text(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    ask(mut c, "SELECT 1 FROM code_files LIMIT 1", [])?.len() == 0
+}
+
+/// The same for documents: without the add-on `docs-text` the index knows their words and vectors, not their text.
+pub const NO_DOCS_TEXT: str = "(this index holds no text of the documents: on the server of the build run `ki addon on docs-text`, then `ki build`; until then `search` finds them by meaning and words, but they cannot be read or searched exactly here)"
+
+pub fn no_docs_text(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    ask(mut c, "SELECT 1 FROM doc_content WHERE doc <> '' LIMIT 1", [])?.len() == 0
+}

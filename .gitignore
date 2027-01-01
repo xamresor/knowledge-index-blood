@@ -1,0 +1,14 @@
+.local/
+.blood-src
+out-kib*
+__pycache__/
+# the author's own install and the tests that ask its index
+HOME.md
+art/
+deploy/
+deploy.sh
+restart.sh
+run-dev.sh
+docs/
+tests/*
+!tests/test_sso.py

@@ -1,0 +1,25 @@
+/// The vector of a question, from the same embedding server the build asked for the vectors of the documents.
+namespace kib
+
+@derive(std.Json)
+priv struct EmbedAsk { model: str, input: Vec<str> }
+@derive(std.Json)
+priv struct EmbedOne { embedding: Vec<f64> }
+@derive(std.Json)
+priv struct EmbedAnswer { data: Vec<EmbedOne> }
+
+/// `[0.1,0.2,...]`, as pgvector reads it. Fails when the server is down; the search then goes on by words.
+pub fn vector_of(url: str, model: str, q: str) -> str needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let asked = EmbedAsk { model: model.clone(), input: ["task: search result | query: $q"] }
+    let req = http.ClientRequest.post("$url/embeddings").with_json(asked).with_timeout(http.ClientTimeout { total_ms: 20_000 })
+    let got = http.Client.execute(req)?.filter_status_ok()?.json<EmbedAnswer>()?
+    let out = "["
+    if got.data.len() > 0 {
+        for i in 0..got.data[0].embedding.len() {
+            if i > 0 { out.push(",") }
+            out.push("${got.data[0].embedding[i]}")
+        }
+    }
+    out.push("]")
+    out
+}

@@ -1,0 +1,97 @@
+/// Every answer passes here once before it leaves: no characters a person cannot see, no keys.
+namespace kib
+
+priv fn hidden(c: u32) -> bool {
+    c == 0xAD || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180F)
+        || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x3164
+        || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0x1BCA0 && c <= 0x1BCA3)
+        || (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE007F)
+}
+
+priv fn key_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+/// Does `w`, a run of letters, digits, `_` and `-`, have the form of a well-known key?
+priv fn is_key(w: str) -> bool {
+    let n = w.len()
+    for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] { if w.starts_with(p) && n >= 40 { return true } }
+    if w.starts_with("github_pat_") && n >= 33 { return true }
+    for p in ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"] { if w.starts_with(p) && n >= 15 { return true } }
+    if (w.starts_with("sk_live_") || w.starts_with("rk_live_")) && n >= 24 { return true }
+    if w.starts_with("AIza") && n == 39 { return true }
+    if (w.starts_with("AKIA") || w.starts_with("ASIA")) && n == 20 && std.text.upper(w) == w { return true }
+    if w.starts_with("sk-") && n >= 23 {
+        let digit = false
+        let big = false
+        let b: [u8] = w
+        for c in b { if std.text.is_ascii_digit(c) { digit = true }; if std.text.is_ascii_upper(c) { big = true } }
+        return digit && big
+    }
+    w.starts_with("eyJ") && n >= 11
+}
+
+pub const REDACTED: str = "[redacted: looks like a secret]"
+
+priv fn without_keys(line: str) -> str {
+    let b: [u8] = line
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if !key_char(b[i]) { i += 1; continue }
+        let start = i
+        while i < b.len() && key_char(b[i]) { i += 1 }
+        if i - start < 11 || !is_key(line[start..i]) { continue }
+        // the three parts of a signed web token are joined by dots
+        if line[start..i].starts_with("eyJ") {
+            let parts: u64 = 1
+            while i + 8 < b.len() && b[i] == '.' && key_char(b[i + 1]) { i += 1; parts += 1; while i < b.len() && key_char(b[i]) { i += 1 } }
+            if parts < 3 { continue }
+        }
+        out.push(line[from..start])
+        out.push(REDACTED)
+        from = i
+    }
+    if from == 0 { return line.clone() }
+    out.push(line[from..line.len()])
+    out
+}
+
+pub fn clean(text: str) -> str {
+    let seen = ""
+    let any = false
+    for c in text.chars() { if hidden(c) { any = true; break } }
+    if any { for c in text.chars() { if !hidden(c) { std.text.push_char(mut seen, c) } } } else { seen = text.clone() }
+    let out = ""
+    let inside = false
+    let first = true
+    for line in seen.split("\n") {
+        if !first { if !inside { out.push("\n") } }
+        first = false
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY") {
+            out.push(REDACTED)
+            inside = !line.contains("-----END ")
+            continue
+        }
+        if inside {
+            // the key goes on while the lines are its letters; a line with a space and no number in front ends it
+            let body = std.text.trim_matches(line, " ")
+            let bar = (body.find("| ") ?? 0)
+            let rest = if bar > 0 && bar < 8 { body[bar + 2..body.len()].clone() } else { body }
+            if line.contains("-----END ") { inside = false; continue }
+            if rest.len() > 15 && !rest.contains(" ") { continue }
+            inside = false
+            out.push("\n")
+        }
+        out.push(without_keys(line))
+    }
+    out
+}
+
+test "keys and hidden characters do not leave the server" {
+    let g = "ghp_${"a1B2".repeat(9)}"
+    assert clean("token $g here\nnext") == "token $REDACTED here\nnext"
+    assert clean("sk-button-primary-large-blue") == "sk-button-primary-large-blue"
+    assert clean("a\u{200B}b\u{E0041}c") == "abc"
+    assert clean("x\n1| -----BEGIN RSA PRIVATE KEY-----\n2| MIIEpAIBAAKCAQEAabcd\n3| -----END RSA PRIVATE KEY-----\n4| after") == "x\n$REDACTED\n4| after"
+    assert clean("plain\n\ntext\n") == "plain\n\ntext\n"
+}
