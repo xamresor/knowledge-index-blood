@@ -42,8 +42,8 @@ blood build kib.main --release -o out-kib
 - `log.blood` the levels and the line
 - `tools.blood` `specs()`: the list of tools and their arguments, checks of a call, the instructions for the client
 - `memory.blood` the graph of the last build in memory, shared by all threads, read again when the build number changes
-- `ways.blood` `graph_path`, `graph_routes`; `map.blood` `repo_map`; `review.blood` `review_context`, `api_breaking`,
-  `co_change`, `co_change_gaps`; `facts.blood` `file_info`, `connections`, `problems`
+- `ways.blood` `graph_path`, `graph_routes`; `map.blood` `repo_map`; `review.blood` `review_context`;
+  `api_breaking.blood` `api_breaking`; `co_change.blood` `co_change`, `co_change_gaps`; `facts.blood` `file_info`, `connections`, `problems`
 - `inbox.blood` the only place that writes, for tokens with `"write": true`; `program.blood` `run_code`: talks to the
   sandbox over a Unix socket, each `ki()` inside is checked with the caller's own rights
 - `access.blood` tokens (SHA-256 only) and what each may see; not named = hidden
@@ -119,4 +119,7 @@ from one random number in a cookie of the browser, so the server keeps nothing b
 
 ## License
 
-AGPL-3.0-or-later, see [LICENSE](LICENSE). Parts by others: [public/NOTICES.md](public/NOTICES.md).
+AGPL-3.0-or-later, see [LICENSE](LICENSE), except two files. `co_change.blood` (the tools `co_change` and `co_change_gaps`) and
+`api_breaking.blood` (`api_breaking`) are under the Business Source License 1.1, see [LICENSE-ADDONS](LICENSE-ADDONS): free for
+personal and non-commercial use, a company that uses them in its work needs a license from SIA Mariman. It is the same split as
+in the [Python version](https://knowledge-index.sereda.lv/licenses). Parts by others: [public/NOTICES.md](public/NOTICES.md).

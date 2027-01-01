@@ -1,0 +1,104 @@
+/// License of this file: Business Source License 1.1, see `LICENSE-ADDONS`. The rest of the program is AGPL-3.0-or-later.
+/// Files that change together, from the git history. After the add-on `co-change` of knowledge-index-pg.
+namespace kib
+
+/// `n` commits held both; `part`: of the changes of the rarer file.
+priv struct Pair { a: str, b: str, n: i64, part: f64 }
+priv struct History { since: str, pairs: Vec<Pair>, changes: std.Map<str, i64> }
+
+priv fn may_see(g: Grantee, key: str) -> bool {
+    let .Ok(at) = try key.find(":") else { return false }
+    g.sees(key[0..at], key[at + 1..key.len()])
+}
+
+/// The build writes the pairs from the git history into one file.
+priv fn history(g: Grantee, path: str) -> History needs { std.sys.Fs } fails { Refused } {
+    let none = Refused { why: "no history here: the server was given no cochange.json (KI_COCHANGE), or the build has not written it yet" }
+    if path.is_empty() { fail none }
+    let .Ok(raw) = try std.sys.Fs.read(path) else { fail none }
+    let .Ok(v) = try std.json.Value.parse_bytes(raw) else { fail none }
+    let h = History { since: "", pairs: [], changes: std.Map.new() }
+    if v.get_view("since") is .Some(s) { h.since = (s.as_str() ?? "").replace(".", " ") }
+    if v.get_view("pairs") is .Some(ps) {
+        for i in 0..ps.len() {
+            let .Some(p) = ps.at_view(i) else { continue }
+            if p.len() < 4 { continue }
+            let a = match p.at_view(0) { .Some(s) => s.as_str() ?? "", .None => "" }
+            let b = match p.at_view(1) { .Some(s) => s.as_str() ?? "", .None => "" }
+            if !may_see(g, a) || !may_see(g, b) { continue }
+            h.pairs.push(Pair { a, b, n: match p.at_view(2) { .Some(k) => k.as_i64() ?? 0, .None => 0 }, part: match p.at_view(3) { .Some(k) => k.as_f64() ?? 0.0, .None => 0.0 } })
+        }
+    }
+    if v.get_view("changes") is .Some(all) {
+        if all is .Object { keys, values } { for i in 0..keys.len() { if may_see(g, keys[i]) { h.changes.insert(keys[i].clone(), values[i].as_i64() ?? 0) } } }
+    }
+    h
+}
+
+priv fn percent(part: f64) -> u64 { (part * 100.0 + 0.001).to_u64() }
+
+/// Does the history's `project:path` end with what was asked?
+priv fn named(key: str, asked: str, only: [str]) -> bool {
+    let at = key.find(":") ?? 0
+    (key == asked || key[at + 1..key.len()].ends_with(asked)) && (only.len() == 0 || has(only, key[0..at]))
+}
+
+priv fn in_change(key: str, changes: [Change]) -> bool {
+    let path = key[(key.find(":") ?? 0) + 1..key.len()].clone()
+    for ch in changes { if ch.path == path || ch.path == key || ch.path.ends_with("/$path") { return true } }
+    false
+}
+
+pub fn together(g: Grantee, store: str, file: str, only: [str], most: u64) -> str needs { std.sys.Fs } fails { Refused } {
+    let h = history(g, store)?
+    let asked = file.trim()
+    while asked.starts_with("./") || asked.starts_with("/") { asked = asked[1..asked.len()].clone(); if asked.starts_with("/") { asked = asked[1..asked.len()].clone() } }
+    if asked.is_empty() { fail Refused { why: "'file' is empty" } }
+    let keys: Vec<str> = []
+    for p in h.pairs { for k in [p.a.clone(), p.b.clone()] { if named(k, asked, only) && !has(keys, k) { keys.push(k.clone()) } } }
+    if keys.is_empty() {
+        for (k, n) in h.changes.entries() { if named(k, asked, only) { return "$k changed in $n commits in the last ${h.since}, but no other file changes with it in at least 40% of those commits" } }
+        return "(no file ending with '$asked' in the git history of the indexed code you may see)"
+    }
+    keys.sort()
+    if keys.len() > 1 { keys.truncate(20); return "Several files match; pass a longer path:\n- ${std.text.join(keys, "\n- ")}" }
+    let key = keys[0].clone()
+    let rows: Vec<Pair> = []
+    for p in h.pairs { if p.a == key { rows.push(p.clone()) } else if p.b == key { rows.push(Pair { a: p.b.clone(), b: p.a.clone(), n: p.n, part: p.part }) } }
+    rows.sort_by({ a, b => if a.n != b.n { b.n.cmp(a.n) } else { a.b.cmp(b.b) } })
+    let out = "$key: changed in ${h.changes.get_cloned(key) ?? 0} commits in the last ${h.since}"
+    for i in 0..std.num.min(rows.len(), most) {
+        let other = rows[i].b.find(":") ?? 0
+        let mine = key.find(":") ?? 0
+        out.push("\n- ${rows[i].b}  together ${rows[i].n}x (${percent(rows[i].part)}% of the rarer file's changes)${if rows[i].b[0..other] != key[0..mine] { "  [other project]" } else { "" }}")
+    }
+    if rows.len() > most { out.push("\n(+${rows.len() - most} more: raise 'limit')") }
+    out
+}
+
+pub fn gaps(g: Grantee, store: str, changes: [Change]) -> str needs { std.sys.Fs } fails { Refused } {
+    let h = history(g, store)?
+    let known: std.Map<str, bool> = std.Map.new()
+    for p in h.pairs { for k in [p.a.clone(), p.b.clone()] { if !known.contains(k) { let yes = in_change(k, changes); known.insert(k.clone(), yes) } } }
+    let miss: std.Map<str, Vec<Pair>> = std.Map.new()
+    for p in h.pairs {
+        let a = known.get_cloned(p.a) ?? false
+        let b = known.get_cloned(p.b) ?? false
+        if a && !b { miss.push_entry(p.b.clone(), p.clone()) }
+        if b && !a { miss.push_entry(p.a.clone(), Pair { a: p.b.clone(), b: p.a.clone(), n: p.n, part: p.part }) }
+    }
+    if miss.len() == 0 { return "(nothing that usually changes with these files is missing)" }
+    let rows: Vec<(i64, str)> = []
+    for (f, with) in miss.entries() {
+        let n: i64 = 0
+        let part: f64 = 0.0
+        let names: Vec<str> = []
+        for p in with { n = std.num.max(n, p.n); part = std.f64.max(part, p.part); if names.len() < 3 { names.push(last_of(p.a, "/")) } }
+        rows.push((n, "- $f  (with ${std.text.join(names, ", ")}; ${n}x, ${percent(part)}%)"))
+    }
+    rows.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    let out = "Usually changed together with this diff, but not in it:"
+    for i in 0..std.num.min(rows.len(), 25) { out.push("\n${rows[i].1}") }
+    if rows.len() > 25 { out.push("\n… +${rows.len() - 25} more") }
+    out
+}

@@ -1,0 +1,101 @@
+/// License of this file: Business Source License 1.1, see `LICENSE-ADDONS`. The rest of the program is AGPL-3.0-or-later.
+/// What a change takes away that a frontend still reads. After the add-on `api-breaking` of knowledge-index-pg.
+namespace kib
+
+/// Words too common to tell anything: half of every response holds them.
+priv const COMMON_KEYS: str = " id data type name status message errors created_at updated_at required nullable string integer boolean array sometimes date numeric email "
+
+/// A changed line `- 'deposit_due' => ...` -> `deposit_due`.
+priv fn key_of(line: str) -> Option<str> {
+    let t = line[1..line.len()].trim()
+    if t.len() < 3 { return .None }
+    let b: [u8] = t
+    if b[0] != '\'' && b[0] != '"' { return .None }
+    let i: u64 = 1
+    while i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '_' || b[i] == '.') { i += 1 }
+    if i == 1 || i >= b.len() || std.text.is_ascii_digit(b[1]) || b[1] == '.' || (b[i] != '\'' && b[i] != '"') { return .None }
+    let rest = t[i + 1..t.len()].trim()
+    if !(rest.starts_with("=>") || rest.starts_with(",") || rest.starts_with("]")) { return .None }
+    let name = t[1..i].clone()
+    .Some(name.split(".")[0].clone())
+}
+
+/// A changed line with `Route::get('users/{id}'` -> (`GET`, `users/{id}`).
+priv fn route_line(line: str) -> Option<(str, str)> {
+    let .Ok(at) = try line.find("Route::") else { return .None }
+    let rest = line[at + 7..line.len()].clone()
+    let .Ok(open_) = try rest.find("(") else { return .None }
+    let verb = std.text.upper(rest[0..open_])
+    if !" GET POST PUT PATCH DELETE MATCH ANY ".contains(" $verb ") { return .None }
+    let arg = rest[open_ + 1..rest.len()].trim()
+    if arg.is_empty() || (arg.byte(0) != '\'' && arg.byte(0) != '"') { return .None }
+    let tail = arg[1..arg.len()].clone()
+    let .Ok(end) = try tail.find(arg[0..1]) else { return .None }
+    let uri = tail[0..end].clone()
+    .Some((verb, std.text.trim_matches(uri, "/").clone()))
+}
+
+priv fn backend_file(path: str) -> bool {
+    if !path.ends_with(".php") { return false }
+    for p in ["Http/Resources", "Http/Requests", "Http/Controllers", "Models", "Transformers", "Serializer"] { if path.contains(p) { return true } }
+    false
+}
+
+pub fn breaking(mut c: pg.Conn, g: Grantee, diff: str, most: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, Refused } {
+    if diff.len() > 1_000_000 { fail Refused { why: "the diff is larger than 1 MB: send the backend files only" } }
+    let gone: std.Map<str, Vec<str>> = std.Map.new()
+    let added: Vec<str> = []
+    let routes_out: Vec<(str, str)> = []
+    let routes_in: Vec<str> = []
+    let path = ""
+    for line in std.text.lines(diff) {
+        if line.starts_with("+++ ") || line.starts_with("--- ") { if side(line[4..line.len()]) is .Some(p) { path = p }; continue }
+        if line.is_empty() || line.starts_with("@@") || (line.byte(0) != '-' && line.byte(0) != '+') { continue }
+        let out_ = line.byte(0) == '-'
+        if path.contains("routes/") { if route_line(line) is .Some(r) { if out_ { routes_out.push(r) } else { routes_in.push("${r.0} ${r.1}") }; continue } }
+        if !backend_file(path) { continue }
+        let .Some(key) = key_of(line) else { continue }
+        if !out_ { added.push(key) } else if !has(gone.get_cloned(key) ?? [], path) { gone.push_entry(key, path.clone()) }
+    }
+    let all = routes_of(mut c, g)?
+    let fronts: Vec<str> = []
+    for r in all { for s in r.callers { if !has(fronts, s.repo) { fronts.push(s.repo.clone()) } } }
+    fronts.sort()
+    let keys: Vec<str> = []
+    for (k, _) in gone.entries() { if !has(added, k) && !COMMON_KEYS.contains(" $k ") && k.len() > 2 { keys.push(k.clone()) } }
+    keys.sort()
+    let found: Vec<str> = []
+    for key in keys {
+        let rx = "(\\.|\\?\\.|\\[['\"]|['\"])$key(\\y|['\"])"
+        let r = ask(mut c, "SELECT f.project, f.path, x.n, left(x.line, 200) FROM code_files f CROSS JOIN LATERAL regexp_split_to_table(f.content, E'\\n') WITH ORDINALITY AS x(line, n) WHERE f.project = ANY ($$1::text[]) AND f.path ~ '\\.(tsx?|jsx?|vue)$$' AND f.content ~ $$2 AND x.line ~ $$2 ORDER BY f.project, f.path COLLATE \"C\", x.n LIMIT 1000", [list(fronts), text(rx)])?
+        let rows: Vec<str> = []
+        for i in 0..r.len() { if g.sees(r.s(i, 0), r.s(i, 1)) { rows.push("    ${r.s(i, 0)}:${r.s(i, 1)}:${r.s(i, 2)}: ${r.s(i, 3).trim()}") } }
+        if rows.is_empty() { continue }
+        let files: Vec<str> = []
+        for f in gone.get_cloned(key) ?? [] { files.push(last_of(f, "/")) }
+        files.sort()
+        let part = "- field `$key` removed in ${std.text.join(files, ", ")}; still read by the frontend:"
+        for i in 0..std.num.min(rows.len(), most) { part.push("\n${rows[i]}") }
+        if rows.len() > most { part.push("\n    … +${rows.len() - most} more lines") }
+        found.push(part)
+    }
+    for r in routes_out {
+        if has(routes_in, "${r.0} ${r.1}") { continue }
+        let from: Vec<str> = []
+        for k in all { if k.uri.contains(r.1) && (r.0 == "ANY" || r.0 == "MATCH" || k.method.contains(r.0)) { for s in k.callers { from.push("${s.repo} ${s.at}") } } }
+        from.truncate(most)
+        found.push("- route ${r.0} /${r.1} removed or changed; ${if from.is_empty() { "no frontend call site found in the index" } else { "called from: ${std.text.join(from, "; ")}" }}")
+    }
+    let names = if fronts.is_empty() { "none" } else { std.text.join(fronts, ", ") }
+    if found.is_empty() { return "(no breaking use found: ${keys.len()} removed field(s), ${routes_out.len()} removed route(s), frontends searched: $names)" }
+    "Possible breaking changes for the frontends ($names). Field names are matched as text: a field of another object with the same name shows up too.\n${std.text.join(found, "\n")}"
+}
+
+// ------------------------------------------------------------------------------------- files that change together
+
+test "keys and routes a diff takes away" {
+    assert key_of("-   'deposit_due' => $$x,") is .Some("deposit_due")
+    assert key_of("-   'a.b' => 1") is .Some("a")
+    assert key_of("-   $$x = 'deposit';") is .None
+    assert route_line("-Route::get('/users/{id}', [A::class])") is .Some(r) && r.0 == "GET" && r.1 == "users/{id}"
+}

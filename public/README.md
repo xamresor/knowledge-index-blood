@@ -120,5 +120,7 @@ rm -r ki-blood
 
 ## Terms
 
-AGPL-3.0-or-later: https://github.com/xamresor/knowledge-index-blood holds the source and the license. It is a test version and comes without any warranty.
+AGPL-3.0-or-later: https://github.com/xamresor/knowledge-index-blood holds the source and the license. The tools `co_change`,
+`co_change_gaps` and `api_breaking` are under the Business Source License 1.1 (`LICENSE-ADDONS`): free for personal and
+non-commercial use, a company that uses them in its work needs a license. It is a test version and comes without any warranty.
 Parts by others: `NOTICES.md`.
