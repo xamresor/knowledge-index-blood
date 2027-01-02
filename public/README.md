@@ -1,4 +1,4 @@
-# Knowledge Index in Blood, 0.5.0 alpha
+# Knowledge Index in Blood, 0.5.1 alpha
 
 The Knowledge Index server rewritten in [Blood](https://github.com/anomalyco/blood). It runs next to the Knowledge Index
 you already have, reads the same index and changes nothing in it. Your usual server stays on its own port.
@@ -15,8 +15,8 @@ What it does, what it lacks and the measurements: https://knowledge-index.sereda
 In the folder that holds `compose.postgres.yml` and `.env`:
 
 ```
-curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.0-linux-x64.tar.gz
-tar xzf ki-blood-0.5.0-linux-x64.tar.gz
+curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.1-linux-x64.tar.gz
+tar xzf ki-blood-0.5.1-linux-x64.tar.gz
 sh ki-blood/setup.sh
 ```
 
