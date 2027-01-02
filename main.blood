@@ -145,7 +145,7 @@ priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<st
     }
 }
 
-pub const VERSION: str = "0.5.1"
+pub const VERSION: str = "0.5.2"
 priv const SOURCE: str = "https://github.com/xamresor/knowledge-index-blood"
 /// The tools that report each place they read; the others name theirs in the text.
 priv const REPORTING: [str; 9] = ["search", "grep", "code_grep", "code_read", "docs_get", "file_info", "version", "inbox_list", "inbox_put"]

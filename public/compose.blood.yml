@@ -5,7 +5,7 @@
 services:
   blood:
     build: ${KI_BLOOD_DIR:-./ki-blood}
-    image: ki-blood:0.5.1
+    image: ki-blood:0.5.2
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

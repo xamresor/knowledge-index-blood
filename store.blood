@@ -101,3 +101,8 @@ pub const NO_DOCS_TEXT: str = "(this index holds no text of the documents: on th
 pub fn no_docs_text(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     ask(mut c, "SELECT 1 FROM doc_content WHERE doc <> '' LIMIT 1", [])?.len() == 0
 }
+
+/// Has a table of the index this column? An index of an older Knowledge Index lacks some; the answers are the same, only later.
+pub fn has_column(mut c: pg.Conn, table: str, column: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    ask(mut c, "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($$1) AND attname = $$2 AND NOT attisdropped", [text(table), text(column)])?.len() > 0
+}

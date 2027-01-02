@@ -1,6 +1,6 @@
 # Knowledge Index in Blood
 
-Alpha, 0.5.1. The [Knowledge Index](https://knowledge-index.sereda.lv/blood) server written in
+Alpha, 0.5.2. The [Knowledge Index](https://knowledge-index.sereda.lv/blood) server written in
 [Blood](https://github.com/anomalyco/blood). It answers the MCP questions of AI agents from the index that lies in Postgres.
 One database and one set of vectors serve every key, and each key sees its own part.
 
@@ -13,11 +13,11 @@ The index is still built by the Python version.
 
 ## Install
 
-Linux on x86-64, Docker Compose and a running Knowledge Index 0.23 or newer. In the folder with `compose.postgres.yml` and `.env`:
+Linux on x86-64, Docker Compose and a running Knowledge Index 0.23 or newer (0.25 for the full speed of exact text). In the folder with `compose.postgres.yml` and `.env`:
 
 ```
-curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.1-linux-x64.tar.gz
-tar xzf ki-blood-0.5.1-linux-x64.tar.gz
+curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.2-linux-x64.tar.gz
+tar xzf ki-blood-0.5.2-linux-x64.tar.gz
 sh ki-blood/setup.sh
 ```
 

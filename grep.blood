@@ -19,6 +19,47 @@ pub fn for_postgres(pattern: str) -> str {
     std.text.from_utf8_slice(out) ?? pattern.clone()
 }
 
+/// Text that every match must hold, or "" when that is not plain to see: the longest run of ordinary characters in a
+/// pattern without groups, classes and choices. Postgres compares plain text several times faster than it runs an expression.
+pub fn must_hold(pattern: str) -> str {
+    let b: [u8] = pattern
+    if pattern.starts_with("***") { return "" }
+    for c in b { if c == '(' || c == '[' || c == '{' || c == '|' || c < ' ' { return "" } }
+    let best: Vec<u8> = []
+    let run: Vec<u8> = []
+    let i: u64 = 0
+    while i <= b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { '.' }
+        let plain = true
+        if c == '\\' {
+            if i + 1 >= b.len() { return "" }
+            i += 1
+            c = b[i]
+            if c >= 128 { return "" }
+            if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                // \b \w \s and the like stand for no character of their own; any other letter may be a code (\x41)
+                if !"yYwWsSdDmMAZ".contains(pattern[i..i + 1]) { return "" }
+                plain = false
+            }
+        } else if c == '.' || c == '^' || c == '$' || c == '*' || c == '+' || c == '?' { plain = false }
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { ' ' }
+        if plain && (next == '*' || next == '?') {
+            // the character may be missing; of a letter outside ASCII every byte goes
+            while c >= 128 && c < 192 && !run.is_empty() { c = run.pop() ?? 0 }
+            plain = false
+        }
+        if plain { run.push(c) } else {
+            if run.len() > best.len() { best = run.clone() }
+            run = []
+        }
+        i += 1
+    }
+    std.text.from_utf8_slice(best) ?? ""
+}
+
+/// The same text as a pattern of LIKE.
+priv fn like_of(t: str) -> str { "%${t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%" }
+
 /// `*.php`, `contracts/**` -> a regular expression over the whole path.
 pub fn glob_to_regex(glob_: str) -> str {
     if glob_.is_empty() { return "" }
@@ -92,10 +133,46 @@ priv fn around_match(line: str, op: str, wide: u64) -> str {
     "CASE WHEN length($line) <= $wide THEN $line WHEN NOT $line $op $$1 THEN left($line, $wide) || '…' ELSE (SELECT CASE WHEN p > 1 THEN '…' ELSE '' END || substr($line, p, $wide) || '…' FROM (SELECT greatest(regexp_instr($line, $$1, 1, 1, 0, '$how') - ${wide / 3}, 1) AS p) q) END"
 }
 
+/// SQL: the lines of a text with their numbers, as `x(line, n)`.
+priv fn lines_sql(column: str) -> str { "unnest(CASE WHEN $column = '' THEN ARRAY[''] ELSE string_to_array($column, E'\\n') END) WITH ORDINALITY AS x(line, n)" }
+
+/// The matching lines of these files of the code, file after file, at most `most` in all: "project:path" -> lines.
+priv fn code_lines(mut c: pg.Conn, files: [(str, str)], rx: str, like: str, op: str, most: u64) -> std.Map<str, Vec<GrepHit>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let projects: Vec<str> = []
+    let paths: Vec<str> = []
+    for (a, b) in files { projects.push(a.clone()); paths.push(b.clone()) }
+    let r = ask(mut c, "SELECT f.project, f.path, x.n, ${around_match("x.line", op, 300)} FROM unnest($$2::text[], $$3::text[]) WITH ORDINALITY AS f(project, path, k) JOIN code_files s ON s.project = f.project AND s.path = f.path CROSS JOIN LATERAL ${lines_sql("s.content")} WHERE ($$4 = '' OR x.line LIKE $$4) AND x.line $op $$1 ORDER BY f.k, x.n LIMIT $most", [text(rx), list(projects), list(paths), text(like)])?
+    let out = std.Map.new<str, Vec<GrepHit>>()
+    let at = ""
+    let had: Vec<GrepHit> = []
+    for i in 0..r.len() {
+        let key = "${r.s(i, 0)}:${r.s(i, 1)}"
+        if key != at {
+            if !had.is_empty() { out.insert(at, had) }
+            at = key
+            had = []
+        }
+        had.push(GrepHit { line: r.int(i, 2).to_u64(), text: r.s(i, 3) })
+    }
+    if !had.is_empty() { out.insert(at, had) }
+    out
+}
+
+/// How many lines match in each of these files: "project:path" -> number.
+priv fn code_counts(mut c: pg.Conn, files: [(str, str)], rx: str, like: str, op: str) -> std.Map<str, u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let projects: Vec<str> = []
+    let paths: Vec<str> = []
+    for (a, b) in files { projects.push(a.clone()); paths.push(b.clone()) }
+    let r = ask(mut c, "SELECT s.project, s.path, count(*) FROM unnest($$2::text[], $$3::text[]) AS f(project, path) JOIN code_files s ON s.project = f.project AND s.path = f.path CROSS JOIN LATERAL ${lines_sql("s.content")} WHERE ($$4 = '' OR x.line LIKE $$4) AND x.line $op $$1 GROUP BY 1, 2", [text(rx), list(projects), list(paths), text(like)])?
+    let out = std.Map.new<str, u64>()
+    for i in 0..r.len() { out.insert("${r.s(i, 0)}:${r.s(i, 1)}", r.int(i, 2).to_u64()) }
+    out
+}
+
 /// The matching lines of these texts, at most `each` of one, with the number of all: hash -> (lines, all).
 priv fn doc_lines(mut c: pg.Conn, hashes: [str], rx: str, op: str, each: u64, wide: u64) -> std.Map<str, (Vec<GrepHit>, u64)> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let out = std.Map.new<str, (Vec<GrepHit>, u64)>()
-    let r = ask(mut c, "SELECT s.hash, s.n, ${around_match("s.line", op, wide)}, s.total FROM (SELECT d.hash, x.n, x.line, row_number() OVER (PARTITION BY d.hash ORDER BY x.n) AS k, count(*) OVER (PARTITION BY d.hash) AS total FROM doc_content d CROSS JOIN LATERAL regexp_split_to_table(d.doc, E'\\n') WITH ORDINALITY AS x(line, n) WHERE d.hash = ANY ($$2::text[]) AND x.line $op $$1) s WHERE s.k <= $each ORDER BY s.hash, s.n", [text(rx), list(hashes)])?
+    let r = ask(mut c, "SELECT s.hash, s.n, ${around_match("s.line", op, wide)}, s.total FROM (SELECT d.hash, x.n, x.line, row_number() OVER (PARTITION BY d.hash ORDER BY x.n) AS k, count(*) OVER (PARTITION BY d.hash) AS total FROM doc_content d CROSS JOIN LATERAL ${lines_sql("d.doc")} WHERE d.hash = ANY ($$2::text[]) AND x.line $op $$1) s WHERE s.k <= $each ORDER BY s.hash, s.n", [text(rx), list(hashes)])?
     for i in 0..r.len() {
         let (had, _) = out.get_cloned(r.s(i, 0)) ?? ([], 0)
         had.push(GrepHit { line: r.int(i, 1).to_u64(), text: r.s(i, 2) })
@@ -119,55 +196,77 @@ pub fn grep(mut c: pg.Conn, g: Grantee, only: [str], a: GrepAsk, code: bool, doc
     let papers: u64 = 0
     let silent: u64 = 0      // halves of the index that hold no text at all
     if code {
-        if no_code_text(mut c)? { out.push("$NO_CODE_TEXT\n"); silent += 1 } else {
-            let rx = "(?n)$exact"
-            let f = ask(mut c, "SELECT project, path, position('PRIVATE KEY' IN content) > 0 FROM code_files WHERE content $op $$1 AND ($$2 = '' OR path ~ $$2) AND ($$3 = '' OR path ~ $$3) AND path !~ '(^|/)\\.env' AND path !~ '(^|/)bootstrap/cache/' ORDER BY project, path COLLATE \"C\"", [text(rx), text(a.path_rx), text(a.folder_rx)])?
-            for i in 0..f.len() {
-                let project = f.s(i, 0)
-                let path = f.s(i, 1)
-                if !g.sees(project, path) || (only.len() > 0 && !has(only, project)) { continue }
-                files += 1
-                if total >= a.most { continue }
-                let at = "$project:$path"
-                if a.mode == "files" { total += 1; led.place(project, path, 0, false); out.push("$at\n"); continue }
-                let m = ask(mut c, "SELECT x.n, ${around_match("x.line", op, 300)} FROM code_files s CROSS JOIN LATERAL regexp_split_to_table(s.content, E'\\n') WITH ORDINALITY AS x(line, n) WHERE s.project = $$2 AND s.path = $$3 AND x.line $op $$1 ORDER BY x.n LIMIT ${if a.mode == "count" { 100_000u64 } else { a.most - total }}", [text(exact), text(project), text(path)])?
-                if a.mode == "count" { total += 1; led.place(project, path, 0, false); out.push("$at:${m.len()}\n"); continue }
-                let hits: Vec<GrepHit> = []
-                for k in 0..m.len() { hits.push(GrepHit { line: m.int(k, 0).to_u64(), text: m.s(k, 1) }); led.place(project, path, m.int(k, 0).to_u64(), false) }
-                total += hits.len()
-                let rows: Vec<str> = if a.context > 0 || f.s(i, 2) == "t" { file_lines(mut c, project, path)? } else { [] }
-                if a.context > 0 && !a.brief && !out.is_empty() { out.push("--\n") }
-                let block = shown(at, hits, rows, a.context, a.brief)
-                led.prints(project, path, std.text.count(block, "\n") - (if a.brief && !(hits.len() == 1 && a.context == 0) { 1u64 } else { 0u64 }))
-                out.push(block)
+        // plain text first: it turns most files away before the expression runs. Only the plain text is for the index, and
+        // not too much of it: Postgres counts every three letters as a cost and would read the whole table instead
+        let must = if op == "~" { must_hold(exact) } else { "" }
+        let like = if must.is_empty() { "" } else { like_of(must) }
+        let plain = if like.is_empty() { "content" } else { "content LIKE $$4 AND coalesce(content, '')" }
+        let args: Vec<pg.Param> = [text("(?n)$exact"), text(a.path_rx), text(a.folder_rx)]
+        if !like.is_empty() { args.push(text(like_of(cut(must, 18)))) }
+        let f = ask(mut c, "SELECT project, path, position('PRIVATE KEY' IN content) > 0 FROM code_files WHERE $plain $op $$1 AND ($$2 = '' OR path ~ $$2) AND ($$3 = '' OR path ~ $$3) AND path !~ '(^|/)\\.env' AND path !~ '(^|/)bootstrap/cache/' ORDER BY project, path COLLATE \"C\"", args)?
+        if f.len() == 0 && no_code_text(mut c)? { out.push("$NO_CODE_TEXT\n"); silent += 1 }
+        let mine: Vec<(str, str)> = []
+        let secret: Vec<bool> = []
+        for i in 0..f.len() {
+            if !g.sees(f.s(i, 0), f.s(i, 1)) || (only.len() > 0 && !has(only, f.s(i, 0))) { continue }
+            mine.push((f.s(i, 0), f.s(i, 1)))
+            secret.push(f.s(i, 2) == "t")
+        }
+        files = mine.len()
+        let counts = if a.mode == "count" { code_counts(mut c, mine[0..std.num.min(files, a.most)], exact, like, op)? } else { std.Map.new<str, u64>() }
+        let found = std.Map.new<str, Vec<GrepHit>>()
+        let read: u64 = 0     // files whose lines are here
+        for i in 0..files {
+            if total >= a.most { break }
+            let (project, path) = mine[i].clone()
+            let at = "$project:$path"
+            if a.mode == "files" { total += 1; led.place(project, path, 0, false); out.push("$at\n"); continue }
+            if a.mode == "count" { total += 1; led.place(project, path, 0, false); out.push("$at:${counts.get_cloned(at) ?? 0}\n"); continue }
+            if i == read {
+                // the lines of the next files at once, more of them each time: a common word fills the answer early
+                let end = std.num.min(files, read * 4 + 16)
+                found = code_lines(mut c, mine[read..end], exact, like, op, a.most - total)?
+                read = end
             }
+            let hits = found.get_cloned(at) ?? []
+            for h in hits { led.place(project, path, h.line, false) }
+            total += hits.len()
+            let rows: Vec<str> = if a.context > 0 || secret[i] { file_lines(mut c, project, path)? } else { [] }
+            if a.context > 0 && !a.brief && !out.is_empty() { out.push("--\n") }
+            let block = shown(at, hits, rows, a.context, a.brief)
+            led.prints(project, path, std.text.count(block, "\n") - (if a.brief && !(hits.len() == 1 && a.context == 0) { 1u64 } else { 0u64 }))
+            out.push(block)
         }
     }
     let lines: u64 = 0
     if docs {
-        if no_docs_text(mut c)? { out.push("$NO_DOCS_TEXT\n"); silent += 1 } else {
-            let rx = if a.exact { exact.clone() } else { any_accent(exact) }
-            let f = ask(mut c, "SELECT substr(d.collection, 4), d.path, d.hash, position('PRIVATE KEY' IN t.doc) > 0 FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection LIKE 'ki-%' AND t.doc $op $$1 AND ($$2 = '' OR d.path ~ $$2) AND ($$3 = '' OR d.path ~ $$3) ORDER BY 1, d.path COLLATE \"C\"", [text("(?n)$rx"), text(a.path_rx), text(a.folder_rx)])?
-            let mine: Vec<u64> = []
-            let hashes: Vec<str> = []
-            for i in 0..f.len() { if g.sees(f.s(i, 0), f.s(i, 1)) && (only.len() == 0 || has(only, f.s(i, 0))) { mine.push(i); hashes.push(f.s(i, 2)) } }
-            papers = mine.len()
-            let names: Option<Names> = if a.brief && papers > 0 { .Some(names_of(shelf(mut c, g, [])?)) } else { .None }
-            let found = if a.mode == "files" || papers == 0 { std.Map.new<str, (Vec<GrepHit>, u64)>() } else { doc_lines(mut c, hashes, rx, op, a.each, a.wide)? }
-            for i in mine {
-                let project = f.s(i, 0)
-                let path = f.s(i, 1)
-                let at = if names is .Some(n) { n.short(project, path) } else { "ki-$project/$path" }
-                if a.mode == "files" { led.place(project, path, 0, true); out.push("$at\n"); continue }
-                let (hits, all) = found.get_cloned(f.s(i, 2)) ?? ([], 0)
-                lines += all
-                if a.mode == "count" { led.place(project, path, 0, true); out.push("$at:$all\n"); continue }
-                for h in hits { led.place(project, path, h.line, true) }
-                let rows: Vec<str> = if a.context > 0 || f.s(i, 3) == "t" { rows_of_text(body_of(mut c, f.s(i, 2))?) } else { [] }
-                if a.context > 0 && !a.brief && !out.is_empty() && !hits.is_empty() { out.push("--\n") }
-                out.push(shown(at, hits, rows, a.context, a.brief))
-                if all > hits.len() { out.push("${if a.brief { "  (" } else { "($at: " }}${all - hits.len()} more lines of it: raise 'limit')\n") }
-            }
+        let must = plain_letters(must_hold(exact))
+        let quick = !must.is_empty() && has_column(mut c, "doc_content", "doc_plain")?
+        let plain = if quick { "t.doc_plain ${if op == "~*" { "ILIKE" } else { "LIKE" }} $$4 AND coalesce(t.doc, '')" } else { "t.doc" }
+        let rx = if a.exact { exact.clone() } else { any_accent(exact) }
+        let args: Vec<pg.Param> = [text("(?n)$rx"), text(a.path_rx), text(a.folder_rx)]
+        if quick { args.push(text(like_of(cut(must, 18)))) }
+        let f = ask(mut c, "SELECT substr(d.collection, 4), d.path, d.hash, position('PRIVATE KEY' IN t.doc) > 0 FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection LIKE 'ki-%' AND $plain $op $$1 AND ($$2 = '' OR d.path ~ $$2) AND ($$3 = '' OR d.path ~ $$3) ORDER BY 1, d.path COLLATE \"C\"", args)?
+        if f.len() == 0 && no_docs_text(mut c)? { out.push("$NO_DOCS_TEXT\n"); silent += 1 }
+        let mine: Vec<u64> = []
+        let hashes: Vec<str> = []
+        for i in 0..f.len() { if g.sees(f.s(i, 0), f.s(i, 1)) && (only.len() == 0 || has(only, f.s(i, 0))) { mine.push(i); hashes.push(f.s(i, 2)) } }
+        papers = mine.len()
+        let names: Option<Names> = if a.brief && papers > 0 { .Some(names_of(shelf(mut c, g, [])?)) } else { .None }
+        let found = if a.mode == "files" || papers == 0 { std.Map.new<str, (Vec<GrepHit>, u64)>() } else { doc_lines(mut c, hashes, rx, op, a.each, a.wide)? }
+        for i in mine {
+            let project = f.s(i, 0)
+            let path = f.s(i, 1)
+            let at = if names is .Some(n) { n.short(project, path) } else { "ki-$project/$path" }
+            if a.mode == "files" { led.place(project, path, 0, true); out.push("$at\n"); continue }
+            let (hits, all) = found.get_cloned(f.s(i, 2)) ?? ([], 0)
+            lines += all
+            if a.mode == "count" { led.place(project, path, 0, true); out.push("$at:$all\n"); continue }
+            for h in hits { led.place(project, path, h.line, true) }
+            let rows: Vec<str> = if a.context > 0 || f.s(i, 3) == "t" { rows_of_text(body_of(mut c, f.s(i, 2))?) } else { [] }
+            if a.context > 0 && !a.brief && !out.is_empty() && !hits.is_empty() { out.push("--\n") }
+            out.push(shown(at, hits, rows, a.context, a.brief))
+            if all > hits.len() { out.push("${if a.brief { "  (" } else { "($at: " }}${all - hits.len()} more lines of it: raise 'limit')\n") }
         }
     }
     // nothing could be searched: say only that
@@ -360,4 +459,18 @@ test "the lines around a match, each once, and no line of a key" {
     assert fitting(rows, 1, 5, 0) == 5 && fitting(rows, 1, 5, 20) == 2 && fitting(rows, 1, 5, 1) == 1
     assert shown("a:b", [all[1].clone()], rows, 0, true) == "a:b:2: two\n"
     assert shown("a:b", [all[6].clone()], rows, 0, false) == "a:b:7:$KEY_LINE\n"
+}
+
+test "the text a match must hold is found only where it is plain to see" {
+    assert must_hold("client_id") == "client_id"
+    assert must_hold("foo\\.bar") == "foo.bar"
+    assert must_hold("\\yclass Draft\\y") == "class Draft"
+    assert must_hold("function .*Sent$$") == "function "
+    assert must_hold("colou?r") == "colo"
+    assert must_hold("ab*cd+e") == "cd"
+    assert must_hold("цена*") == "цен"
+    assert must_hold("a|b") == ""
+    assert must_hold("get(User)?") == ""
+    assert must_hold("\\x41bc") == ""
+    assert must_hold("***=a\\.b") == ""
 }

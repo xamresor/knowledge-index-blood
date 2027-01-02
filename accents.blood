@@ -10,6 +10,16 @@ priv fn forms_of(c: std.text.Char) -> str {
     ""
 }
 
+/// The text with each accented letter written plain, as the column `doc_plain` of the index holds it.
+pub fn plain_letters(t: str) -> str {
+    let out = ""
+    for c in t.chars() {
+        let f = forms_of(c)
+        if f.is_empty() { std.text.push_char(mut out, c) } else { out.push(f[0..1]) }
+    }
+    out
+}
+
 /// The pattern with each letter that has accented forms written as the class of them all. Escapes, group heads and
 /// named classes stay as they are. The pattern is already in the form Postgres reads.
 pub fn any_accent(pattern: str) -> str {
@@ -86,3 +96,5 @@ test "letters are searched in all their forms, the rest of a pattern stays" {
     assert any_accent("и") == "и"
     assert any_accent("U").contains("Ū") && !any_accent("U").contains("ū")
 }
+
+test "a text is written in plain letters" { assert plain_letters("Jūrmalas ielā Ģ-1, цена") == "Jurmalas iela G-1, цена" }
