@@ -21,8 +21,10 @@ priv fn holders(mut c: pg.Conn, p: Phrase, mine: Option<view Shelf>) -> Vec<Hit>
         let a = params.len() + 1
         let t = p.tokens[i]
         params.push(text(t))
-        params.push(text(if p.prefix && i + 1 == n { after(t) } else { "$t\u{1}" }))
-        let range = "term >= $$$a::text COLLATE \"C\" AND term < $$${a + 1}::text COLLATE \"C\""
+        let open_ = p.prefix && i + 1 == n
+        if open_ { params.push(text(after(t))) }
+        // a whole word is asked for with `=`: behind a range Postgres expects few rows, and a phrase with "to" in it took 1.5 s
+        let range = if open_ { "term >= $$$a::text COLLATE \"C\" AND term < $$${a + 1}::text COLLATE \"C\"" } else { "term = $$$a::text COLLATE \"C\"" }
         if n == 1 { from = "(SELECT doc_id, field, tf::float8 AS n FROM doc_postings WHERE $range) o"; break }
         let one = "(SELECT doc_id, field, unnest(pos) AS x FROM doc_postings WHERE $range) p$i"
         if i == 0 { from = one } else { from.push(" JOIN $one ON p$i.doc_id = p0.doc_id AND p$i.field = p0.field AND p$i.x = p0.x + $i") }
