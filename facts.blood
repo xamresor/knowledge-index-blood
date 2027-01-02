@@ -246,6 +246,24 @@ pub fn connections(mut c: pg.Conn, g: Grantee, service: str) -> str needs { std.
 @derive(std.Json)
 priv struct Gap { project: str, kind: str, @std.Json(rename: "where") where_: str = "", message: str = "", others: Vec<str> = [] }
 
+/// The message with every project the asker may not see written as "(hidden)". The methods a hidden API answers on a path
+/// are a part of its contract: they go too, as in the Python server.
+priv fn hide_ends(k: Gap, sees: str -> bool) -> str {
+    let words = k.message.clone()
+    let hidden = false
+    for o in k.others { if !sees(o) { hidden = true; words = words.replace(o, "(hidden)") } }
+    let end = " has no such route."
+    if hidden && k.kind == "unknown-route" && words.contains(end) { words = "${words.split(end)[0]}$end" }
+    words
+}
+
+test "a hidden API keeps its methods to itself, a visible one shows them" {
+    let row = "{\"project\": \"web\", \"kind\": \"unknown-route\", \"where\": \"src/a.ts:L1\", \"message\": \"Calls DELETE /x, but api has no such route. The path answers only GET, POST.\", \"reason\": \"wrong-method\", \"others\": [\"api\"]}"
+    let .Ok(k) = try std.json.decode<Gap>(row) else { assert false; return }
+    assert hide_ends(k, { o => o != "api" }) == "Calls DELETE /x, but (hidden) has no such route."
+    assert hide_ends(k, { _ => true }) == k.message
+}
+
 /// `which`: a project, a kind, or project/kind; empty = all.
 pub fn problems(mut c: pg.Conn, g: Grantee, which: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let r = ask(mut c, "SELECT row::text FROM index_rows WHERE kind = 'problems' ORDER BY seq", [])?
@@ -257,9 +275,7 @@ pub fn problems(mut c: pg.Conn, g: Grantee, which: str) -> str needs { std.sys.N
         let p = std.text.lower(k.project)
         let kind = std.text.lower(k.kind)
         if !want.is_empty() && want != p && want != kind && want != "$p/$kind" { continue }
-        let words = k.message.clone()
-        for o in k.others { if !g.project(o) { words = words.replace(o, "(hidden)") } }
-        k.message = words
+        k.message = hide_ends(k, { o => g.project(o) })
         // the folders of the server are nobody's business but the owner's
         if !g.all && k.where_.starts_with("/") { let tail = k.where_.split("/"); k.where_ = "${k.project}:${std.text.join(tail[std.num.max(3, tail.len()) - 3..tail.len()].to_vec(), "/")}" }
         rows.push(k)
