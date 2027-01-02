@@ -23,6 +23,9 @@ sh ki-blood/setup.sh
 
 Settings, admin pages, sign-in with the company account, how to remove it: [public/README.md](public/README.md).
 
+A client that speaks only stdio, or a directory that starts the server to read its tools: [public/stdio.sh](public/stdio.sh) starts the server on
+your machine and joins stdin and stdout to it (Node and `mcp-remote` needed).
+
 ## Build
 
 Blood 0.0.30 and clang 21 on Linux.
