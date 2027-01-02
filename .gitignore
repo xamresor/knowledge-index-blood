@@ -14,3 +14,4 @@ docs/*
 tests/*
 !tests/test_sso.py
 !tests/test_parity.py
+!tests/test_parity_list.py

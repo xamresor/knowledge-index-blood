@@ -95,7 +95,7 @@ priv fn report(mut c: pg.Conn, x: Graph, g: Grantee, seen: [bool], routes_: [Con
 
 priv fn stamp_of(seconds: f64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }) }
 
-priv const SHAPE: str = "%H%x1f%aI%x1f%an%x1f%ae%x1f%G?%x1f%GS"
+priv const SHAPE: str = "%H%x1f%aI%x1f%an%x1f%ae%x1f%G?%x1f%GS%x1f%GF"
 
 /// A commit as `_meta` tells it. The fields stand in the order of the alphabet: the receipt of an answer counts on it.
 @derive(std.Json)
@@ -114,29 +114,46 @@ pub struct Commit {
     signature: Option<str> = .None
     @std.Json(omit_empty: true)
     signer: Option<str> = .None
+    /// The key and not its name: two keys may carry one name.
+    @std.Json(omit_empty: true)
+    signer_fingerprint: Option<str> = .None
+    /// `modified` or `untracked`: the file on disk is not the one of its last commit.
+    @std.Json(omit_empty: true)
+    state: Option<str> = .None
 }
 
 /// `who`: may the caller read who wrote it? A commit's author is a claim: anybody can write any name there.
 priv fn commit_of(row: str, who: bool, signed: bool) -> Option<Commit> {
     let p = row.trim().split("\u{1f}")
-    if p.len() != 6 || p[0].len() < 40 { return .None }
+    if p.len() != 7 || p[0].len() < 40 { return .None }
     let signer: Option<str> = if who && (p[4] == "G" || p[4] == "U") && !p[5].is_empty() { .Some(p[5].clone()) } else { .None }
-    .Some(Commit { commit: .Some(p[0].clone()), date: .Some(p[1].clone()), author: if who { .Some(p[2].clone()) } else { .None }, author_email: if who { .Some(p[3].clone()) } else { .None }, signature: .Some(signature(p[4], signed)), signer })
+    let signer_fingerprint: Option<str> = if who && (p[4] == "G" || p[4] == "U") && !p[6].is_empty() { .Some(p[6].clone()) } else { .None }
+    .Some(Commit { commit: .Some(p[0].clone()), date: .Some(p[1].clone()), author: if who { .Some(p[2].clone()) } else { .None }, author_email: if who { .Some(p[3].clone()) } else { .None }, signature: .Some(signature(p[4], signed)), signer, signer_fingerprint })
 }
 
 pub fn Commit.told(c: Commit) -> str {
     if c.committed is .Some(_) { return "(in no commit yet)" }
+    if c.commit is .None { return "(git does not track this file)" }
     let name = if c.author is .Some(a) { " · author (claimed) $a <${c.author_email ?? ""}>" } else { "" }
-    "${c.commit ?? ""} · ${c.date ?? ""}$name · signature ${c.signature ?? ""}${if c.signer is .Some(s) { " · signer $s" } else { "" }}"
+    "${c.commit ?? ""} · ${c.date ?? ""}$name · signature ${c.signature ?? ""}${if c.signer is .Some(s) { " · signer $s" } else { "" }}${if c.signer_fingerprint is .Some(k) { " · key $k" } else { "" }}${if c.state is .Some(_) { " · the file on the server is not as committed" } else { "" }}"
 }
 
 priv fn has_signature(file: str, commit: str) -> bool needs { Log, std.sys.Process } {
     match git_at(file, ["cat-file", "commit", commit.clone()]) { .Some(t) => { let end = t.find("\n\n") ?? t.len(); t[0..end].contains("\ngpgsig") }, .None => false }
 }
 
+priv fn state_of(file: str) -> Option<str> needs { Log, std.sys.Process } {
+    let .Some(out) = git(file, ["status", "--porcelain=v1", "--ignored=no"]) else { return .None }
+    if out.trim().is_empty() { .None } else if out.starts_with("??") { .Some("untracked") } else { .Some("modified") }
+}
+
 pub fn last_commit(file: str, who: bool) -> Option<Commit> needs { Log, std.sys.Process } {
-    let .Some(row) = git(file, ["log", "-1", "--format=$SHAPE"]) else { return .None }
-    commit_of(row, who, has_signature(file, row[0..std.num.min(row.len(), 40)]))
+    let state = state_of(file)
+    let last: Option<Commit> = match git(file, ["log", "-1", "--format=$SHAPE"]) { .Some(row) => commit_of(row, who, has_signature(file, row[0..std.num.min(row.len(), 40)])), .None => .None }
+    if state is .None { return last }
+    let c = last ?? Commit {}
+    c.state = state
+    .Some(c)
 }
 
 /// The commit that last changed one line.

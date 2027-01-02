@@ -32,9 +32,10 @@ blood check --all-errors
 blood test
 blood build kib.main --release -o out-kib
 KIB_TEST_DB=postgres://login:password@127.0.0.1:5432/db python3 tests/test_parity.py ./out-kib
+python3 tests/test_parity_list.py ../knowledge-index-pg   # every setting of the Python server is named in docs/parity.md
 ```
 
-The last line needs a Postgres with pgvector and pg_trgm. It makes a schema of its own there and removes it.
+`test_parity.py` needs a Postgres with pgvector and pg_trgm. It makes a schema of its own there and removes it.
 
 `public/build.sh` packs the archive. `KIB_DOWNLOAD` names the folder it goes to.
 
@@ -118,7 +119,7 @@ from one random number in a cookie of the browser, so the server keeps nothing b
 
 ## Known gaps
 
-- Against the Python server, row by row: [docs/parity.md](docs/parity.md). Missing: the paid add-ons and OAuth for MCP clients.
+- Against the Python server, row by row: [docs/parity.md](docs/parity.md). Missing: OAuth for MCP clients, rights from the groups of the company account, `KI_VECTOR_KEY`, the paid add-ons.
 - After a crash the new process reads the graph again, so answers are late for some seconds under load (the slowest of
   315 with six kills in ten seconds: 7 s). Nobody is called when a process crashes: it is only in the log.
 - The sandbox server comes from `../knowledge-index-pg`; `deploy.sh` corrects its limits (dash takes one per `ulimit`).

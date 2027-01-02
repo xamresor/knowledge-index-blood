@@ -20,6 +20,8 @@ priv struct TokenRow {
     admin: bool = false
     /// May it read the code itself? `false`: answers with names, files and lines only.
     source: bool = true
+    /// Accounts on the code host, `github:octocat`, and mail addresses (host_access.blood).
+    logins: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -36,6 +38,7 @@ pub struct Grantee {
     write: bool = false
     admin: bool = false
     source: bool = true
+    logins: Vec<str> = []
     /// The lines of code left for today and the number a day has; -1 = nobody counts them (meter.blood).
     left: i64 = -1
     a_day: i64 = 0
@@ -118,7 +121,7 @@ pub fn read_access(path: str) -> Vec<Grantee> needs { std.sys.Fs } fails { std.s
     for t in file.tokens {
         let rules: Vec<(str, Vec<Rule>)> = []
         for r in t.rules { rules.push((r.project.clone(), read_rules(std.sys.Fs.read(r.file)?.to_str()?))) }
-        out.push(Grantee { name: t.name.clone(), sha256: std.text.lower(t.sha256), all: t.projects.contains("*"), projects: t.projects.clone(), rules, write: t.write, admin: t.admin, source: t.source })
+        out.push(Grantee { name: t.name.clone(), sha256: std.text.lower(t.sha256), all: t.projects.contains("*"), projects: t.projects.clone(), rules, write: t.write, admin: t.admin, source: t.source, logins: read_logins(t.logins).0 })
     }
     out
 }
@@ -156,7 +159,15 @@ pub fn People.refresh(mut p: People) needs { std.sys.Fs, Log } {
 }
 
 priv fn grantee_of(k: office.Key) -> Grantee {
-    Grantee { name: k.name.clone(), sha256: k.sha256.clone(), all: k.projects.contains("*"), projects: k.projects.clone(), rules: [], write: k.write, admin: k.admin, source: k.source }
+    Grantee { name: k.name.clone(), sha256: k.sha256.clone(), all: k.projects.contains("*"), projects: k.projects.clone(), rules: [], write: k.write, admin: k.admin, source: k.source, logins: k.logins.clone() }
+}
+
+/// Everybody with a key, for the admin pages.
+pub fn People.all(mut p: People) -> Vec<Grantee> needs { std.sys.Fs, Log } {
+    p.refresh()
+    let out = p.fixed.clone()
+    for k in p.ring.keys { out.push(grantee_of(k)) }
+    out
 }
 
 /// Whose token this is, if it works today.

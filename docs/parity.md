@@ -7,6 +7,7 @@ Both servers read one Postgres index and should answer alike. This list compares
 - **ported**: added on 2027-01-02, with a test in `tests/test_parity.py`.
 - **differs**: both have it, with the difference named.
 - **left out**: with the reason.
+- **missing**: not here yet, and somebody may need it.
 
 What Blood can do and Python cannot is a list of its own, at the end.
 
@@ -81,7 +82,28 @@ What Blood can do and Python cannot is a list of its own, at the end.
 | `KI_CODE_FILES_ALERT` 200 an hour | ported | a line in the log and in the journal |
 | `KI_CALL_LIMIT` 600 a minute | ported | 429 with `Retry-After` |
 | `KI_MAX_GRAPH_JOBS`, `KI_MAX_DOCS_JOBS`, `KI_MAX_RUN_JOBS`, `KI_JOB_WAIT` | left out | the number of desks and workers is the limit here (`KI_DESKS`, `KI_WORKERS`) |
-| OAuth for agents | left out | not part of this work |
+
+## People, accounts and the code host
+
+Python has these in `contrib/users` and `bin/host_access.py`. The first comparison went tool by tool and did not name them.
+
+| What | State | Notes |
+|---|---|---|
+| access from GitHub, GitLab, Bitbucket and Gitea: `KI_HOST_ACCESS`, `KI_HOST_ACCESS_MODE`, `KI_HOST_ACCESS_STALE_HOURS`, `KI_HOST_ACCESS_EMAILS` | ported | the same rules over the same answer. Python asks the hosts and keeps the answer in the database; this server reads it every 5 seconds through a view that shows that one row |
+| asking the hosts: `KI_HOST_ACCESS_INTERVAL`, `KI_HOST_ACCESS_MAX_WAIT`, `KI_GITHUB_TOKEN`, `KI_GITLAB_TOKEN`, `KI_BITBUCKET_TOKEN`, `KI_BITBUCKET_USER`, `KI_GITEA_TOKEN`, `KI_PLATFORM_TOKEN` | left out | stays in Python with the sync: one place holds the tokens |
+| the accounts of a person | differs | on a key here (`logins` in the access file, a field on the page), on a user there |
+| a mail address that matches a member of the repository | differs | it has to stand among the accounts of the key. In Python the name of a user is an address and counts by itself |
+| `host-only` | differs | the list of synced projects is a file, named by `KI_SYNCED`. Without it every project needs a grant of the host |
+| a key that sees everything, in `host-only` | differs | it is cut like the others, and so no longer counts as one that sees everything: the whole text of an error and the number of aliases are not for it |
+| a change of rights at the host as an audit event | left out | Python writes it when it asks the hosts; the page here shows the state |
+| single sign-on for the admin pages: `KI_SSO`, `KI_SSO_ISSUER`, `KI_SSO_CLIENT_ID`, `KI_SSO_CLIENT_SECRET`, `KI_SSO_EMAIL_DOMAINS`, `KI_SSO_LABEL`, `KI_SSO_SCOPES`, `KI_SSO_GROUPS_CLAIM`, `KI_SSO_TRUST_EMAIL`, `KI_LOCAL_LOGIN`, `KI_PUBLIC_URL` | same | |
+| rights from the groups of the company account: `KI_SSO_GROUPS`, `KI_SSO_GROUPS_FILE`, `KI_SSO_EMAIL_CLAIM`, `KI_SSO_ONLY` | missing | here the account opens the admin pages only |
+| sign-in of an agent through the browser: `KI_OAUTH`, `KI_OAUTH_*` | missing | an agent comes with a key |
+| users with a password and mail: `KI_SMTP_*`, `KI_RESET_PER_DAY`, `KI_SIGNIN_IDLE_DAYS`, `KI_ADMINS`, `KI_ADMIN_SESSION_IDLE`, `KI_LOGIN_LIMIT`, `KI_LOGIN_LIMIT_ALL`, `KI_LOGIN_WINDOW` | left out | here a person has a key; a page session ends after an hour without a click |
+| users made by the company directory: `KI_SCIM_TOKEN` | missing | |
+| rights from a program of your own: `KI_PERMISSION_URL`, `KI_LOGIN_URL`, `KI_PUBLIC_LOGIN_URL`, `KI_LOGIN_ENV`, `KI_LOGIN_TIMEOUT`, `KI_HOOK_HEADERS`, `KI_AUTH_*`, `KI_URL`, `KI_TOKEN` | missing | |
+| calls sent to a log server: `KI_AUDIT_*` | missing | the journal can be saved as CSV |
+| days a record is kept: `KI_JOURNAL_DAYS`, `KI_JOURNAL_WORDS` | same | `KI_JOURNAL`, `KI_RETENTION_DAYS` and `KI_RETENTION_ARGS_DAYS` belong to the usage log of Python |
 
 ## Instructions, skills, settings
 
@@ -98,6 +120,43 @@ What Blood can do and Python cannot is a list of its own, at the end.
 | `KI_REBUILD_NOTE` | left out | it compares settings of the build, and the build is Python |
 | `KI_DOCS_GREP_CACHE_MB`, `KI_DOCS_EXTRACT_BUDGET` | left out | texts come from the database, no PDF is opened for an answer |
 | building the index, the model for vectors | left out | stay in Python |
+
+## Pages, commands and protections
+
+Compared on 2027-01-02 a second time, by the headings of the Python documentation.
+
+| What | State | Notes |
+|---|---|---|
+| a quoted line that imitates a line of the server (`[projects: ...]`, the foot of a page) is marked with a bar | ported | here also `[provenance: ...]`, and inside `batch` and `run_code` |
+| all records of one person to erase: `ki privacy erase` | ported | on the journal page, for the person chosen there. The lines stay without the name, the chain is made anew, a place that was broken before stays broken, and a key made here is deleted |
+| to export: `ki privacy export` | differs | the CSV of the journal with the person chosen; acts of an admin on the person's key are not in it |
+| `provenance`: `signer_fingerprint`, `state` of a file that is not as committed | ported | |
+| `provenance`: `branch` of a project | left out | the list of folders the build leaves does not hold it |
+| the page where a person makes their own keys | missing | the admin makes them |
+| pages "Tools", "Index" with the button "Rebuild", settings and add-ons at run time, "How to" | left out | the index is built and set up in Python |
+| page "Usage", the "Audit" tab | differs | the overview and the journal |
+| git runs no program of an indexed folder; secrets and invisible characters are cut out of every answer | same | |
+| a hidden project and one that does not exist give the same answer | same | |
+| `/metrics` | left out | a paid add-on |
+| the commands of `ki` | left out | they build the index; here there is `kib admin-key` |
+
+## Every other setting of the Python server
+
+`tests/test_parity_list.py` reads the settings out of the documentation of the Python server and fails when one is not named on this page.
+
+| Settings | State | Notes |
+|---|---|---|
+| `KI_VECTOR_KEY` | missing | vectors turned with a secret key cannot be compared here. The server sees the key's fingerprint in the index, searches by words and says so; `mode: vec` is refused |
+| the same under both names: `KI_LOG`, `KI_DEBUG`, `KI_INBOX`, `KI_SANDBOX_SOCKET`, `KI_EMBED_URL`, `KI_EMBED_MODEL` | same | |
+| under another name here: `KI_DATABASE_URL` (`KI_DB_URL`), `KI_HTTP_PORT` (`KI_PORT`) | differs | |
+| the build: `KI_EMBED_*`, `KI_EXTRACT`, `KI_EXTRACT_*`, `KI_OCR`, `KI_OCR_*`, `KI_SCIP_*`, `KI_CARDS_*`, `KI_CHUNKING`, `KI_COLLECTION`, `KI_CONFIG`, `KI_DATA`, `KI_HOME`, `KI_FORCE`, `KI_GRAPH_OUT`, `KI_IN_CODE_DOCS`, `KI_LOCAL_PATHS`, `KI_MAP`, `KI_ROUTES`, `KI_ROUTES_DIR`, `KI_TABLE_ROWS`, `KI_DOCS_NUMBER_TERMS`, `KI_SELF_DOCS_NAME`, `KI_SYNC_*`, `KI_REFRESH_*`, `KI_REBUILD`, `KI_QMD_*`, `KI_PG_*`, `KI_VENDOR_*`, `KI_ADDONS` | left out | this server reads what the build left |
+| how the Python process works: `KI_WARM`, `KI_WARM_KEEPALIVE`, `KI_GRAPH_CACHE_FILES`, `KI_GRAPH_VIEWS`, `KI_ROUTE_ENGINE`, `KI_CURSOR_*`, `KI_HTTP_HOST`, `KI_HTTP_IDLE_TIMEOUT`, `KI_HTTP_PROGRESS`, `KI_SERVER`, `KI_TRUSTED_PROXIES`, `KI_SESSION_DIR`, `KI_USAGE_FILE`, `KI_SOURCE_URL`, `KI_FEEDBACK_URL` | left out | a cursor holds its question here, and nothing is kept for it |
+| one tool for each: `KI_GREP`, `KI_DOCS_GREP`, `KI_DOCS_CHECK`, `KI_DOCS_HIT_SECTION`, `KI_DOCS_INSTRUCTIONS`, `KI_CONTRACT_EDGES`, `KI_PROVENANCE_VERSION` | left out | the usual value of each is what runs here; the last one is planned in Python and not there yet |
+| the sandbox: `KI_SANDBOX_MAX`, `KI_SANDBOX_STRICT`, `KI_RUN_DATA_MB` | same | they belong to the sandbox service, which is the same one |
+| the inbox: `KI_INBOX_MAX_MB`, `KI_INBOX_PROJECT` | left out | |
+| the local HTTP API: `KI_API_TOKEN`, `KI_READ_TOKEN` | left out | `/call` takes the same keys as `/mcp` |
+| paid add-ons: `KI_LICENSE`, `KI_LICENSE_PERSONAL`, `KI_METRICS`, `KI_METRICS_TOKEN`, `KI_DATADICT_DIR`, `KI_DOCS_SCAN`, `KI_SCAN_*`, `KI_JIRA_*`, `KI_SENTRY_*`, `KI_TRIAGE_PROJECTS` | left out | under another license |
+| on the side of the agent: `KI_GUARD`, `KI_GUARD_*` | same | a hook of the client, it works with either server |
 
 ## Only here
 

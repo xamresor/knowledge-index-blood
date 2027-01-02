@@ -166,7 +166,7 @@ priv fn inner(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<
     let wrong = fault(tool, given)
     if !wrong.is_empty() { return .Err(wrong) }
     let r: Result<str, str> = match (try std.json.decode<Args>(raw)) {
-        .Ok(a) => try { .Ok(clean(run(mut c, conf, brain, g, tool, a, mut led)?)) } catch { Refused { why } => .Err("$tool: $why"), e => .Err("$tool: ${told(e, conf.debug && g.all)}") }
+        .Ok(a) => try { .Ok(inert(clean(run(mut c, conf, brain, g, tool, a, mut led)?))) } catch { Refused { why } => .Err("$tool: $why"), e => .Err("$tool: ${told(e, conf.debug && g.all)}") }
         .Err(e) => .Err("$tool: bad arguments: ${e.field ?? "value"}, expected ${e.expected}")
     }
     trail.push(Step { tool: tool.clone(), about: about_of(given, conf.words), ok: r is .Ok(_) })
@@ -232,14 +232,17 @@ priv fn search(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex
     let terms = terms_and_phrases(q)
     let mode = if a.mode.is_empty() { "auto" } else { a.mode.clone() }
     let down = ""
-    let vector = if mode == "lex" { "" } else { vector_of(conf.embed, conf.model, q) catch {
+    // vectors turned with a secret key (KI_VECTOR_KEY of the build) cannot be compared with a plain question: the nearest would be wrong ones
+    let turned: bool = mode != "lex" && vectors_turned(mut c)?
+    if turned { down = "no answer that fits: the vectors of this index are turned with KI_VECTOR_KEY, which this server does not know" }
+    let vector = if mode == "lex" || turned { "" } else { vector_of(conf.embed, conf.model, q) catch {
         http.ClientError.Request { kind, .. } => { down = "$kind"; "" }
         http.ClientError.Response { status, kind, .. } => { down = "HTTP $status $kind"; "" }
         std.json.Bad { .. } => { down = "an answer it cannot read"; "" }
     } }
     if !down.is_empty() {
         if mode != "auto" { Log.line(.Warn, "the vector server gave $down"); fail Refused { why: "search: mode '$mode' needs the vector server, and it gave $down. Ask with mode: lex, or leave 'mode' out" } }
-        Log.line(.Warn, "the vector server gave $down, this search goes by words only")
+        Log.line(.Warn, "this search goes by words only: the vector server gave $down")
     }
     let near: Vec<i64> = if vector.len() > 2 { nearest(mut c, s, vector, conf.model, 20)? } else { [] }
     let f = rank(mut c, s, !g.all, terms, near, std.num.max(want, 5), mode == "vec", a.refuse ?? conf.refuse, conf.strict)?
@@ -346,7 +349,8 @@ priv fn reply(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<
         let c = take_conn(conf, idle)?
         defer give_back(idle, move c)
         let r = match tool { "batch" => batch(mut c, conf, brain, g, a.calls, mut trail, mut led)?, "run_code" => run_code(mut c, conf, brain, g, a.code, mut trail, mut led)?, _ => run(mut c, conf, brain, g, tool, a, mut led)? }
-        let t = clean(r)
+        // a batch and a program are made of answers that went through this already
+        let t = if tool == "batch" || tool == "run_code" { clean(r) } else { inert(clean(r)) }
         let (f, more) = origin(mut c, g, conf.sources, t, mut led, wants_of(if now.provenance.is_empty() { a.provenance } else { now.provenance }).0)?
         facts = f
         told_ = more
@@ -520,17 +524,36 @@ priv layer DeskDoor: http.Exchange {
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(http.Response.status(meta.match_status)) }
 }
 
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// The caller's rights with what the code hosts give (host_access.blood). The answer of the hosts is read under the lock:
+/// a question that comes meanwhile waits for it and is not judged by an old one.
+priv fn with_hosts(conf: Conf, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, hosts: std.sync.Shared<std.sync.Mutex<HostView>>, move g: Grantee) -> Grantee
+    needs { Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let now = seconds()
+    std.sync.Shared.with_mutex(hosts) { mut h => {
+        if h.due(now) { try { let c = take_conn(conf, idle)?; defer give_back(idle, move c); h.refresh(mut c, now) } catch { e => { let _ = told(e, false); h.lost() } } }
+        h.apply(move g, now.to_f64())
+    } }
+}
+
 /// One of the threads of a desk: the work. It checks the token itself, so the front is not taken at its word.
-priv layer Desk(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, people: std.sync.Shared<std.sync.Mutex<People>>): http.WorkerHandler
+priv layer Desk(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, people: std.sync.Shared<std.sync.Mutex<People>>, hosts: std.sync.Shared<std.sync.Mutex<HostView>>): http.WorkerHandler
     needs { Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == 2 {
             if !std.crypto.ct_eq(req.header("X-House") ?? "", house_word(conf.db)) { return http.Outcome.Reply(http.Response.status(401)) }
-            return http.Outcome.Reply(try { let c = take_conn(conf, idle)?; defer give_back(idle, move c); http.Response.json(200, facts_of(mut c)?) } catch { e => { let _ = told(e, false); http.Response.status(503) } })
+            return http.Outcome.Reply(try { let c = take_conn(conf, idle)?; defer give_back(idle, move c)
+                let f = facts_of(mut c)?
+                let all = std.sync.Shared.with_mutex(people) { mut p => p.all() }
+                f.host = std.sync.Shared.with_mutex(hosts) { mut h => { let now = seconds(); if h.due(now) { h.refresh(mut c, now) }; h.facts(all, now.to_f64()) } }
+                http.Response.json(200, f) } catch { e => { let _ = told(e, false); http.Response.status(503) } })
         }
         let .Some(g) = std.sync.Shared.with_mutex(people) { mut p => p.find(req.header("Authorization") ?? "") } else { return http.Outcome.Reply(http.Response.status(401)) }
         let .Ok(raw) = try std.text.from_utf8(req.body_bytes().to_vec()) else { return http.Outcome.Reply(http.Response.status(400)) }
+        g = with_hosts(conf, idle, hosts, move g)
         if conf.no_source { g.source = false }
         // the front counts: what this key may still read today
         let left = pg.decode_i64(req.header("X-Left") ?? "") ?? -1
@@ -598,6 +621,14 @@ priv fn number(name: str, usual: i64, low: i64, high: i64) -> u64 needs { std.sy
 /// `on`, `1`, `true`, `yes`, and the other way round; anything else leaves the usual.
 priv fn switch(name: str, usual: bool) -> bool needs { std.sys.Env } {
     match std.text.lower(std.sys.Env.var_non_empty(name) ?? "") { "on" | "1" | "true" | "yes" => true, "off" | "0" | "false" | "no" => false, _ => usual }
+}
+
+/// The settings of access from the code host, under the names of the Python server. A word the mode does not know is the stricter one.
+priv fn host_rules() -> HostRules needs { std.sys.Env } {
+    let said = std.text.lower(std.sys.Env.var_non_empty("KI_HOST_ACCESS_EMAILS") ?? "gitlab,bitbucket")
+    let mails: Vec<str> = []
+    for k in std.text.split_whitespace(said.replace(",", " ")) { if has(HOST_KINDS, k) { mails.push(k.clone()) } }
+    HostRules { on: switch("KI_HOST_ACCESS", false), strict: std.text.lower(std.sys.Env.var_non_empty("KI_HOST_ACCESS_MODE") ?? "union") != "union", stale: number("KI_HOST_ACCESS_STALE_HOURS", 24, 1, 8760).to_f64() * 3600.0, mails, synced: std.sys.Env.var_non_empty("KI_SYNCED") ?? "" }
 }
 
 /// KI_TOOLS_OFF: names with commas or spaces.
@@ -700,6 +731,8 @@ priv fn desk() -> str
     }
     let people = std.sync.Shared.new_mutex(People.new(read_access(need("KI_ACCESS")?)?, std.sys.Env.var_non_empty("KI_STATE") ?? ""))
     defer { std.sync.Shared.release_mutex(move people) }
+    let hosts = std.sync.Shared.new_mutex(HostView.new(host_rules()))
+    defer { std.sync.Shared.release_mutex(move hosts) }
     let port = bounded(pg.decode_i64(std.sys.Env.arg(1) ?? "") ?? 0, 0, 65_535)
     let parent = bounded(pg.decode_i64(std.sys.Env.arg(2) ?? "") ?? 0, 0, 4_194_304)
     let workers = number("KI_WORKERS", 6, 1, 64)
@@ -716,7 +749,7 @@ priv fn desk() -> str
     scope {
         let watch = fork { stay_with(parent) }
         let ended: Result<(), str> = provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
-            provide { http.SseHub.None, Desk(conf, brain, idle, people) } {
+            provide { http.SseHub.None, Desk(conf, brain, idle, people, hosts) } {
                 scope {
                     let hands = fork { pool.run() }
                     let r: Result<(), str> = provide { http.WorkerLane.FromPool(pool) } {

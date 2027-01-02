@@ -35,6 +35,12 @@ pub fn build_of(mut c: pg.Conn) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tl
     if r.len() == 0 { 0 } else { r.int(0, 0) }
 }
 
+/// Did the build turn the vectors with a secret key? It leaves the key's fingerprint then.
+pub fn vectors_turned(mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let r = ask(mut c, "SELECT value FROM meta WHERE key = 'vector_key_fp'", [])?
+    r.len() > 0 && !r.s(0, 0).is_empty()
+}
+
 // -------------------------------------------------------------------------------- documents of a grantee
 
 pub struct Doc { id: i64, project: str, path: str, title: str, hash: str, words: f64 }

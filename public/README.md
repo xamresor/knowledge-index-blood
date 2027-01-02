@@ -47,6 +47,9 @@ sign-ins, refused keys and every change of a key. The words of a question are no
 `KI_BLOOD_JOURNAL_WORDS=true`; tell your people if you do. A name of a file or a symbol that was asked for is kept, and a failed call
 keeps the start of its error. Lines older than 90 days are removed (`KI_BLOOD_JOURNAL_DAYS`). You can save it as CSV.
 
+Somebody left, or asks you to delete what you keep about them? Choose the name in the journal and open "Take ... out of the records":
+every line of theirs loses the name and what it was about, and a key made here with that name is deleted.
+
 Each line holds the hash of the line before it, so a line changed or taken out by hand is seen by "Check that nothing was
 changed". Somebody who can write to the volume and recounts every hash after it is not caught: for that, save the CSV elsewhere.
 
@@ -78,6 +81,23 @@ KI_BLOOD_SSO_ADMINS=anna@firm.com, group:ki admins
 - Microsoft Entra does not say that a mail address is confirmed: set `KI_BLOOD_SSO_TRUST_EMAIL=on` if only your admins can change addresses.
 - Groups come from the claim `groups`; for Keycloak roles set `KI_BLOOD_SSO_GROUPS_CLAIM=realm_access.roles`.
 - The provider is asked at the sign-in only. A person who loses the account stays in until they sign out, for 12 hours at most, or an hour without a click.
+
+## Rights from GitHub, GitLab, Bitbucket or Gitea
+
+Who may read a repository on the code host sees its project here. Your usual Knowledge Index asks the host every 15 minutes and keeps
+the answer in the database; this server reads that answer and never talks to the host. So set it up there first:
+https://knowledge-index.sereda.lv/server#access-from-the-git-host. It works for projects that come from a `[[source]]` block.
+
+1. `KI_HOST_ACCESS=on` in `.env`, then start both servers again.
+2. Give each key its accounts, on the admin page or in the access file: `"logins": ["github:octocat", "git.example.com:ann"]`.
+   Write `github:`, `gitlab:` and `bitbucket:` for the public hosts, and the name of the host for your own server. A mail address
+   works for GitLab and Bitbucket (`KI_HOST_ACCESS_EMAILS`).
+
+What the host gives is added to the projects chosen here. With `KI_HOST_ACCESS_MODE=host-only` a project from a host needs both, for a
+key that sees everything, too. If a host has not answered for 24 hours (`KI_HOST_ACCESS_STALE_HOURS`), it opens nothing, and the page
+"People and keys" says so. Somebody who loses the repository loses the project at the next answer of the host.
+
+Did you run `setup.sh` before this was there? Running it again makes the view it needs, and a new key for your agent.
 
 ## Keys in a file
 
@@ -118,7 +138,7 @@ in its line of the access file, or the box on the admin page.
 
 ## Known gaps
 
-Saving files with `inbox_put` is off here. Also missing: single sign-on for agents and the paid add-ons. The whole comparison with the
+Saving files with `inbox_put` is off here. Also missing: single sign-on for agents, rights from the groups of the company account, and the paid add-ons. With `KI_VECTOR_KEY` set the search goes by words only. The whole comparison with the
 Python server: https://github.com/xamresor/knowledge-index-blood/blob/main/docs/parity.md
 
 It may crash. It starts again by itself and writes why: `docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml logs blood`.

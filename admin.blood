@@ -10,7 +10,7 @@ priv const ROWS: u64 = 100
 pub struct ShelfFact { name: str, docs: i64, files: i64 }
 /// What a desk tells about the index, for these pages only.
 @derive(std.Json)
-pub struct Facts { build: i64, projects: Vec<ShelfFact>, down: str = "" }
+pub struct Facts { build: i64, projects: Vec<ShelfFact>, down: str = "", host: HostFacts = HostFacts {} }
 
 /// Front and desks know the address of the database and nobody else does, so its sum tells them apart from a stranger.
 pub fn house_word(db: str) -> str { office.sha("the house of $db") }
@@ -31,8 +31,10 @@ pub fn admin_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/admin/keys", 15, http.BodyPlan.Worker {})?
     b.add_with_plan(.Post, "/admin/keys", 16, http.BodyPlan.Worker {})?
     b.add_with_plan(.Post, "/admin/keys/switch", 17, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/admin/keys/logins", 22, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/journal", 18, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/journal.csv", 19, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/admin/journal/erase", 23, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/sso", 20, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/sso/callback", 21, http.BodyPlan.Worker {})?
 }
@@ -72,7 +74,7 @@ pub fn admin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: h
     let .Some(at) = seat else { return office.goto("/admin/login") }
     let v = Visit { who: at.who.clone(), form: at.form.clone(), folder, sso: at.sso }
     let sent = pairs_of(req.body_bytes())
-    if route == 14 || route == 16 || route == 17 {
+    if route == 14 || route == 16 || route == 17 || route == 22 || route == 23 {
         if !std.crypto.ct_eq(office.field(sent, "form"), v.form) { return office.guarded(http.Response.text(403, "this form did not come from the admin pages: open the page again")) }
     }
     let asked_ = pairs_of(req.query())
@@ -84,7 +86,9 @@ pub fn admin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: h
         15 => keys_page(bureau, v, facts(floor, house), .None, "")
         16 => make_key(bureau, v, facts(floor, house), sent, req)
         17 => switch_key(bureau, v, facts(floor, house), sent)
-        18 => journal_page(bureau, v, asked_)
+        22 => change_logins(bureau, v, facts(floor, house), sent)
+        18 => journal_page(bureau, v, asked_, "", false)
+        23 => erase_person(bureau, v, sent)
         19 => journal_csv(bureau, v, asked_)
         _ => overview(bureau, v, facts(floor, house), floor)
     }
@@ -234,11 +238,11 @@ priv fn keys_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: 
     let (fixed, ring) = std.sync.Shared.with_mutex(bureau) { mut b => { b.people.refresh(); (b.people.fixed.clone(), b.people.ring.clone()) } }
     for g in fixed {
         let rights = "${if g.write { "writes to the inbox" } else { "reads" }}${if g.source { "" } else { ", no source code" }}${if g.admin { ", admin" } else { "" }}"
-        rows.push(key_row(v, whos, g.name, sees_text(g.all, g.projects, g.rules.len() > 0), rights, "the access file", "", !has(ring.blocked, g.name), ""))
+        rows.push(key_row(v, whos, g.name, sees_text(g.all, g.projects, g.rules.len() > 0), rights, "the access file", "", !has(ring.blocked, g.name), "", host_cell(v, f.host, g.name, g.logins, false)))
     }
     for k in ring.keys {
         let rights = "${if k.write { "writes to the inbox" } else { "reads" }}${if k.source { "" } else { ", no source code" }}${if k.admin { ", admin" } else { "" }}"
-        rows.push(key_row(v, whos, k.name, sees_text(k.projects.contains("*"), k.projects, false), rights, "${k.by}, ${k.made}", k.until, !k.off, if !k.off && !k.works(today) { "ended" } else { "" }))
+        rows.push(key_row(v, whos, k.name, sees_text(k.projects.contains("*"), k.projects, false), rights, "${k.by}, ${k.made}", k.until, !k.off, if !k.off && !k.works(today) { "ended" } else { "" }, host_cell(v, f.host, k.name, k.logins, true)))
     }
     let boxes: Vec<html.Html> = []
     for p in f.projects { let n = p.name.clone(); boxes.push(html"<label><input type=\"checkbox\" name=\"project\" value=\"$n\">$n</label>") }
@@ -246,10 +250,57 @@ priv fn keys_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: 
     let bad = office.note(wrong, true)
     let down = office.note(f.down, true)
     let form = v.form.clone()
-    show(v, "/admin/keys", "People and keys", html"$top$bad$down<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th><th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset><fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"nosource\" value=\"1\">no source code: names, files and lines only</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
+    let head = if f.host.on { html"<th>Accounts on the code host</th>" } else { html"" }
+    let news = host_news(f.host)
+    let field = if f.host.on { html"<label class=\"f\">Accounts on the code host: the projects this person may read there open here, too<input name=\"logins\" maxlength=\"1000\" placeholder=\"github:octocat, git.example.com:ann\" autocomplete=\"off\"></label>" } else { html"" }
+    show(v, "/admin/keys", "People and keys", html"$top$bad$down$news<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th>$head<th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset>$field<fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"nosource\" value=\"1\">no source code: names, files and lines only</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
 }
 
-priv fn key_row(v: Visit, used: [Count], name: str, sees: str, rights: str, from: str, until: str, on: bool, word: str) -> html.Html {
+/// How the code hosts answered: when, and what went wrong.
+priv fn host_news(h: HostFacts) -> html.Html {
+    if !h.on { return html"" }
+    let when_ = if h.ran.is_empty() { "never" } else { "${office.short_time(h.ran)} UTC" }
+    let way = if h.strict { "host-only: a project that comes from a host needs its grant and the choice made here" } else { "union: what the host gives is added to what is chosen here" }
+    let wrong: Vec<str> = []
+    if !h.stale.is_empty() { wrong.push("No good answer for too long, so the host opens nothing in: ${std.text.join(h.stale, ", ")}.") }
+    for e in h.errors { wrong.push(e.clone()) }
+    let bad = office.note(std.text.join(wrong, " "), true)
+    html"<p class=\"muted\">Rights from the code host, $way. Last asked: $when_, projects: ${h.asked}.</p>$bad"
+}
+
+/// A cell with the accounts of a key and what they open; the accounts of a key made here can be changed.
+priv fn host_cell(v: Visit, h: HostFacts, name: str, logins: Vec<str>, mine: bool) -> html.Html {
+    if !h.on { return html"" }
+    let now = std.text.join(logins, ", ")
+    let gift = ""
+    for g in h.gifts { if g.name == name && !g.projects.is_empty() { gift = "opens ${std.text.join(g.projects, ", ")}" } }
+    if !mine { return html"<td class=\"w\">$now <span class=\"muted\">$gift</span></td>" }
+    let form = v.form.clone()
+    html"<td class=\"w\">$now <span class=\"muted\">$gift</span><details><summary>Change</summary><form method=\"post\" action=\"/admin/keys/logins\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"name\" value=\"$name\"><input name=\"logins\" maxlength=\"1000\" value=\"$now\" aria-label=\"Accounts of $name\" autocomplete=\"off\"><button>Save</button></form></details></td>"
+}
+
+priv fn sent_logins(sent: [(str, str)]) -> (Vec<str>, str) { read_logins(std.text.split_whitespace(office.field(sent, "logins").replace(",", " "))) }
+priv fn bad_login(one: str) -> str { "The account ${short(one, 120)} cannot be read. $LOGIN_HINT" }
+
+priv fn change_logins(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: Facts, sent: [(str, str)]) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock } {
+    let name = office.field(sent, "name")
+    let (logins, wrong) = sent_logins(sent)
+    if !wrong.is_empty() { return keys_page(bureau, v, f, .None, bad_login(wrong)) }
+    let bad = std.sync.Shared.with_mutex(bureau) { mut b => {
+        b.people.refresh()
+        let r = b.people.ring.clone()
+        let found = false
+        for i in 0..r.keys.len() { if r.keys[i].name == name { found = true; r.keys[i].logins = logins.clone() } }
+        if b.people.shut { "The list of keys cannot be read, so nothing was changed." } else if !found { "There is no key named $name among those made here." } else {
+            let e = keep(mut b, r)
+            if e.is_empty() { b.note(act_of(v.who, "key.accounts", "$name: ${if logins.is_empty() { "none" } else { std.text.join(logins, ", ") }}", true, "")) }
+            e
+        }
+    } }
+    if bad.is_empty() { Log.line(.Info, "admin: ${v.who} changed the accounts of $name"); office.goto("/admin/keys") } else { keys_page(bureau, v, f, .None, bad) }
+}
+
+priv fn key_row(v: Visit, used: [Count], name: str, sees: str, rights: str, from: str, until: str, on: bool, word: str, host: html.Html) -> html.Html {
     let n: i64 = 0
     let last = ""
     for c in used { if c.name == name { n = c.n; last = office.short_time(c.last) } }
@@ -260,7 +311,7 @@ priv fn key_row(v: Visit, used: [Count], name: str, sees: str, rights: str, from
         else { html"<form method=\"post\" action=\"/admin/keys/switch\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"name\" value=\"$name\"><input type=\"hidden\" name=\"to\" value=\"$to\"><button aria-label=\"Switch on $name\">Switch on</button></form>" }
     let seen = if sees.len() > 60 { let n_ = std.text.split(sees, ", ").len(); html"<details><summary>$n_ projects</summary>$sees</details>" } else { html"$sees" }
     let cls = if state == "works" { "t" } else { "t bad" }
-    html"<tr><td class=\"t\">$name</td><td class=\"$cls\">$state</td><td>$act</td><td class=\"w\">$seen</td><td class=\"t\">$rights</td><td class=\"t\">$until</td><td class=\"n\">$n</td><td class=\"t\">$last</td><td class=\"t\">$from</td></tr>"
+    html"<tr><td class=\"t\">$name</td><td class=\"$cls\">$state</td><td>$act</td><td class=\"w\">$seen</td>$host<td class=\"t\">$rights</td><td class=\"t\">$until</td><td class=\"n\">$n</td><td class=\"t\">$last</td><td class=\"t\">$from</td></tr>"
 }
 
 priv fn make_key(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: Facts, sent: [(str, str)], req: http.Request) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -271,13 +322,15 @@ priv fn make_key(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: F
         for (k, p) in sent { if k == "project" { for q in f.projects { if q.name == p { projects.push(p.clone()) } } } }
     }
     let admin_ = !office.field(sent, "admin").is_empty()
+    let (logins, odd) = sent_logins(sent)
     let wrong = if !office.good_key_name(name) { "A name has letters, digits, dots and dashes, at most 40 of them." }
         else if !office.good_day(until) { "The last day is written as 2027-03-31." }
-        else if projects.is_empty() && !admin_ { "Choose what this key may see: everything, or at least one project." } else { "" }
+        else if !odd.is_empty() { bad_login(odd) }
+        else if projects.is_empty() && !admin_ && logins.is_empty() { "Choose what this key may see: everything, or at least one project." } else { "" }
     if !wrong.is_empty() { return keys_page(bureau, v, f, .None, wrong) }
     let .Some(secret) = office.new_secret() else { return keys_page(bureau, v, f, .None, "The server has no random numbers just now.") }
-    let key = office.Key { name: name.clone(), sha256: office.sha(secret), projects, write: !office.field(sent, "write").is_empty(), source: office.field(sent, "nosource").is_empty(), admin: admin_, made: office.now_text()[0..10].clone(), by: v.who.clone(), until }
-    let what = "$name: ${sees_text(key.projects.contains("*"), key.projects, false)}${if key.write { ", writes" } else { "" }}${if key.source { "" } else { ", no source code" }}${if admin_ { ", admin" } else { "" }}"
+    let key = office.Key { name: name.clone(), sha256: office.sha(secret), projects, write: !office.field(sent, "write").is_empty(), source: office.field(sent, "nosource").is_empty(), admin: admin_, made: office.now_text()[0..10].clone(), by: v.who.clone(), until, logins }
+    let what = "$name: ${sees_text(key.projects.contains("*"), key.projects, false)}${if key.logins.is_empty() { "" } else { ", accounts ${std.text.join(key.logins, ", ")}" }}${if key.write { ", writes" } else { "" }}${if key.source { "" } else { ", no source code" }}${if admin_ { ", admin" } else { "" }}"
     let bad = std.sync.Shared.with_mutex(bureau) { mut b => {
         b.people.refresh()
         let known = false
@@ -351,8 +404,9 @@ priv fn pick(name: str, label: str, all: [str], now: str) -> html.Html {
     html"<label>$label<select name=\"$name\"><option value=\"\">all</option>$o</select></label>"
 }
 
-priv fn journal_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, a: [(str, str)]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn journal_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, a: [(str, str)], said: str, bad: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let w = wanted(a)
+    let word = office.note(said, bad)
     let (_, whos, _) = week(v.folder, 30)
     let names: Vec<str> = []
     for c in whos { names.push(c.name.clone()) }
@@ -387,7 +441,45 @@ priv fn journal_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, 
     let csv = "/admin/journal.csv?all=1$words"
     let list = if rows.is_empty() { html"<p class=\"muted\">Nothing like that in the journal.</p>" } else { html"<div class=\"scroll\"><table><thead><tr><th>Time, UTC</th><th>Who</th><th>What</th><th>About</th><th class=\"n\">ms</th><th>End</th><th>Note</th></tr></thead><tbody>$rows</tbody></table></div>" }
     let _ = bureau
-    show(v, "/admin/journal", "Journal", html"$checked<form class=\"row\" method=\"get\" action=\"/admin/journal\">$who_$tool_<label>Day<input type=\"date\" name=\"day\" value=\"$day\"></label><label><span>$failed only failed</span></label><label><span>$acts only admin acts</span></label><button>Show</button></form>$list<div class=\"pages\">$before$after<a href=\"$csv\">Save as CSV</a><a href=\"/admin/journal?check=1\">Check that nothing was changed</a></div>")
+    let out = if w.who.is_empty() || w.who == office.ERASED { html"" } else { erase_form(v, w.who) }
+    show(v, "/admin/journal", "Journal", html"$word$checked<form class=\"row\" method=\"get\" action=\"/admin/journal\">$who_$tool_<label>Day<input type=\"date\" name=\"day\" value=\"$day\"></label><label><span>$failed only failed</span></label><label><span>$acts only admin acts</span></label><button>Show</button></form>$list<div class=\"pages\">$before$after<a href=\"$csv\">Save as CSV</a><a href=\"/admin/journal?check=1\">Check that nothing was changed</a></div>$out")
+}
+
+priv fn erase_form(v: Visit, name: str) -> html.Html {
+    let form = v.form.clone()
+    html"<details><summary>Take $name out of the records</summary><p>Save the CSV above first if this person asked for what is kept about them. Then every line of theirs loses the name and what it was about, in all days. The time, the tool and the end stay. A key with this name that was made here is deleted. This cannot be undone.</p><form class=\"stack\" method=\"post\" action=\"/admin/journal/erase\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"name\" value=\"$name\"><label class=\"f\">The name once more<input name=\"again\" required autocomplete=\"off\"></label><div><button class=\"stop\">Take the name out</button></div></form></details>"
+}
+
+/// One person out of everything this server keeps: the journal, the keys made here, the counted lines.
+priv fn erase_person(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, sent: [(str, str)]) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock } {
+    let name = office.field(sent, "name")
+    let back: Vec<(str, str)> = [("who", name.clone())]
+    if name.is_empty() || name == office.ERASED || office.field(sent, "again").trim() != name { return journal_page(bureau, v, back, "The name does not match, so nothing was changed.", true) }
+    if name == v.who { return journal_page(bureau, v, back, "This is the name you came in with, so nothing was changed.", true) }
+    let (bad, fixed) = std.sync.Shared.with_mutex(bureau) { mut b => {
+        b.people.refresh()
+        let fixed = false
+        for g in b.people.fixed { if g.name == name { fixed = true } }
+        let r = b.people.ring.clone()
+        let had = r.keys.len()
+        r.keys.retain({ k => k.name != name })
+        for i in 0..r.keys.len() { if r.keys[i].by == name { r.keys[i].by = office.ERASED } }
+        // the key goes first: a question that came in between would write the name again
+        let bad = if b.people.shut { "The list of keys cannot be read, so nothing was changed." } else { keep(mut b, r) }
+        if bad.is_empty() {
+            if had > 0 { b.hall.put_out(name) }
+            b.meter.forget(name)
+            let _ = b.calls.seen.remove(name)
+            match b.book.erase(name) {
+                .Ok(n) => b.note(act_of(v.who, "journal.erased", "", true, "$n lines of one person"))
+                .Err(why) => bad = "Not finished: $why. Do it again when that is mended."
+            }
+        }
+        (bad, fixed)
+    } }
+    if !bad.is_empty() { Log.line(.Error, "admin: a person was not taken out of the records: $bad"); return journal_page(bureau, v, back, bad, true) }
+    Log.line(.Info, "admin: ${v.who} took one person out of the records")
+    journal_page(bureau, v, [], "Done. The name is in no line and in no key made here.${if fixed { " It still stands in the access file: take it out there, or its next question is kept under the name again." } else { "" }} The log of the container is not touched.", false)
 }
 
 priv fn journal_csv(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, a: [(str, str)]) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock } {

@@ -52,6 +52,12 @@ services:
       KI_RUN_MAX_OUTPUT: ${KI_BLOOD_RUN_MAX_OUTPUT:-}
       KI_RECEIPT_KEY: ${KI_BLOOD_RECEIPT_KEY:-}
       KI_CALL_LIMIT: ${KI_BLOOD_CALL_LIMIT:-}              # questions of one key in a minute, 600; 0: no limit
+      # rights from GitHub, GitLab, Bitbucket, Gitea: the same lines of .env the usual server reads, and it asks the hosts
+      KI_HOST_ACCESS: ${KI_HOST_ACCESS:-off}
+      KI_HOST_ACCESS_MODE: ${KI_HOST_ACCESS_MODE:-union}
+      KI_HOST_ACCESS_STALE_HOURS: ${KI_HOST_ACCESS_STALE_HOURS:-24}
+      KI_HOST_ACCESS_EMAILS: ${KI_HOST_ACCESS_EMAILS:-gitlab,bitbucket}
+      KI_SYNCED: /var/lib/knowledge-index/synced-projects.json
       # the admin pages: a key, the company account (single sign-on, README.md), or both
       KI_LOCAL_LOGIN: ${KI_BLOOD_LOCAL_LOGIN:-on}
       KI_SSO: ${KI_BLOOD_SSO:-on}                          # does nothing until the issuer is set

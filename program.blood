@@ -83,9 +83,9 @@ priv fn cut_to(t: str, what: str, most: u64) -> str {
 /// What the caller reads of a finished program.
 pub fn told_end(s: Said, most: u64) -> str {
     let parts: Vec<str> = []
-    if !s.output.trim().is_empty() { parts.push(cut_to(s.output.trim_end(), "output", most)) }
+    if !s.output.trim().is_empty() { parts.push(inert(clean(cut_to(s.output.trim_end(), "output", most)))) }
     if s.error is .Some(e) { parts.push("(error: ${short(e, 2000)})") }
-    if s.value is .Some(v) { if !v.is_null() { parts.push(cut_to(v.as_str() ?? v.encode(), "returned value", most)) } }
+    if s.value is .Some(v) { if !v.is_null() { parts.push(inert(clean(cut_to(v.as_str() ?? v.encode(), "returned value", most)))) } }
     parts.push("[run_code: ${s.calls} ki() call(s)]")
     std.text.join(parts, "\n\n")
 }

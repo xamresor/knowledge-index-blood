@@ -1,0 +1,259 @@
+/// Access from the code host: who may read a repository on GitHub, GitLab, Bitbucket or Gitea sees its project here. The
+/// Python build asks the hosts (bin/host_access.py there) and leaves the answer in the database; this server reads it and
+/// never talks to a host. The rules are those of the Python server, and whatever cannot be read opens nothing.
+namespace kib
+
+@derive(std.Json)
+pub struct HostMember { logins: Vec<str> = [], email: str = "" }
+@derive(std.Json)
+pub struct HostEntry {
+    kind: str = ""
+    /// The name of the host, with its port when that is not the usual one.
+    host: str = ""
+    public: bool = false
+    gone: bool = false
+    /// The time of the last good answer, in seconds.
+    ok: Option<f64> = .None
+    error: str = ""
+    members: Vec<HostMember> = []
+}
+@derive(std.Json)
+pub struct HostSnap { ran: Option<f64> = .None, projects: std.Map<str, HostEntry> }
+@derive(std.Json)
+priv struct SyncedRow { name: str = "" }
+@derive(std.Json)
+priv struct SyncedFile { projects: Vec<SyncedRow> }
+
+/// What the owner set. `strict` is `host-only`: a synced project needs the grant by hand and the one of the host.
+pub struct HostRules { on: bool = false, strict: bool = false, stale: f64 = 86_400.0, mails: Vec<str> = [], synced: str = "" }
+
+/// What one desk knows of the hosts now.
+pub struct HostView {
+    rules: HostRules
+    snap: HostSnap
+    /// Every project of the index.
+    names: Vec<str> = []
+    /// The projects `ki sync` listed; `known` is false when the list cannot be read.
+    synced: Vec<str> = []
+    known: bool = false
+    read_at: i64 = 0
+    names_at: i64 = 0
+    said: str = ""
+}
+
+/// For the admin pages: how the hosts answered and what each key gets from them.
+@derive(std.Json)
+pub struct HostGift { name: str, projects: Vec<str> }
+@derive(std.Json)
+pub struct HostFacts { on: bool = false, strict: bool = false, ran: str = "", asked: i64 = 0, stale: Vec<str> = [], errors: Vec<str> = [], gifts: Vec<HostGift> = [] }
+
+pub const HOST_KINDS: [str; 4] = ["github", "gitlab", "bitbucket", "gitea"]
+pub const LOGIN_HINT: str = "An account is written as host:login, for example github:octocat or git.example.com:ann, and a mail address as it is. A host with a port, or one named github, gitlab, bitbucket or gitea, goes in square brackets: [git.example.com:8443]:ann, [gitlab.com:8443]:ann, [gitlab]:ann."
+/// Another question reads the answer of the hosts again after so many seconds.
+priv const HOST_AGAIN: i64 = 5
+priv const NAMES_AGAIN: i64 = 60
+
+/// The one public host `github:ann` means. Gitea has none.
+priv fn public_host(kind: str) -> str { match kind { "github" => "github.com", "gitlab" => "gitlab.com", "bitbucket" => "bitbucket.org", _ => "" } }
+priv fn is_public_host(host: str) -> bool { host == "github.com" || host == "gitlab.com" || host == "bitbucket.org" }
+
+priv fn all_of(s: str, more: str) -> bool {
+    let b: [u8] = s
+    let m: [u8] = more
+    for c in b {
+        let good = std.text.is_ascii_alnum(c)
+        for x in m { if x == c { good = true } }
+        if !good { return false }
+    }
+    !s.is_empty()
+}
+priv fn all_digits(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return false } }
+    !s.is_empty()
+}
+priv fn good_port(s: str) -> bool { all_digits(s) && s.len() <= 5 && (pg.decode_i64(s) ?? 0) > 0 && (pg.decode_i64(s) ?? 0) < 65_536 }
+/// What stands before the first `sep` and after it; the second is empty when there is none.
+priv fn parted(s: str, sep: str) -> (str, str, bool) {
+    match (try s.find(sep)) { .Ok(k) => (s[0..k].clone(), s[k + sep.len()..s.len()].clone(), true), .Err(_) => (s.clone(), "", false) }
+}
+
+pub fn is_mail(s: str) -> bool {
+    let (who_, at, found) = parted(s, "@")
+    if !found || !all_of(who_, "._+-") || !all_of(at, ".-") || !at.contains(".") { return false }
+    for part in at.split(".") { if part.is_empty() { return false } }
+    true
+}
+
+/// `host:login` in two: the scope (`github`, a host, `host:port`, or `[gitlab]` for a host of that name) and the login.
+/// Nothing when it is written wrong or could mean two things.
+pub fn split_login(v: str) -> Option<(str, str)> {
+    if v.starts_with("[") {
+        let (inside, login, closed) = parted(v[1..v.len()].clone(), "]:")
+        let (host, port, with_port) = parted(inside, ":")
+        if !closed || login.is_empty() || !all_of(host, ".-") || (with_port && !good_port(port)) { return .None }
+        if with_port { return .Some(("$host:$port", login)) }
+        return .Some((if has(HOST_KINDS, host) { "[$host]" } else { host }, login))
+    }
+    let (scope, login, found) = parted(v, ":")
+    if !found || login.is_empty() || !all_of(scope, ".-") { return .None }
+    let (head, rest, more) = parted(login, ":")
+    let provider = has(HOST_KINDS, scope) || is_public_host(scope)
+    if more && !provider && all_digits(head) && head.len() <= 5 {
+        if !good_port(head) || rest.is_empty() { return .None }
+        return .Some(("$scope:$head", rest))
+    }
+    // no login of GitHub, GitLab or Gitea has a colon, so this is a port, and that needs brackets
+    if more && provider && scope != "bitbucket" && scope != "bitbucket.org" { return .None }
+    .Some((scope, login))
+}
+
+/// The accounts of a key as they are kept: small letters, one way of writing, no double. The second value is the one that is wrong.
+pub fn read_logins(words: [str]) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    for w in words {
+        let v = std.text.lower(w.trim())
+        if v.is_empty() { continue }
+        let one = if is_mail(v) { v.clone() } else {
+            let .Some((scope, login)) = split_login(v) else { return (out, v) }
+            if login.len() > 100 || !all_of(login, "._@{}:+~-") { return (out, v) }
+            let (host, _, with_port) = parted(scope, ":")
+            if with_port && (has(HOST_KINDS, host) || is_public_host(host)) { "[$scope]:$login" } else { "$scope:$login" }
+        }
+        if !has(out, one) { out.push(one) }
+    }
+    out.sort()
+    (out, "")
+}
+
+/// Does `scope` name the host of this project? `gitlab:ann` is ann on gitlab.com and nowhere else: the ann of another
+/// GitLab may be another person.
+priv fn binds(scope: str, e: HostEntry) -> bool {
+    if e.host.is_empty() { return false }
+    if has(HOST_KINDS, scope) { return scope == e.kind && e.host == public_host(scope) }
+    if scope.starts_with("[") { return scope[1..scope.len() - 1] == e.host }
+    scope == e.host
+}
+
+priv fn fresh(e: HostEntry, now: f64, limit: f64) -> bool { match e.ok { .Some(t) => now - t <= limit, .None => false } }
+
+/// The projects the hosts give to somebody with these accounts.
+pub fn host_grants(snap: HostSnap, rules: HostRules, logins: [str], now: f64) -> Vec<str> {
+    let ids: Vec<(str, str)> = []
+    let mails: Vec<str> = []
+    for l in logins { if is_mail(l) { mails.push(l.clone()) } else if split_login(l) is .Some(x) { ids.push(x) } }
+    let out: Vec<str> = []
+    if snap.ran is .None { return out }
+    for (project, e) in snap.projects.entries() {
+        if !fresh(e, now, rules.stale) || e.gone { continue }
+        if e.public { out.push(project.clone()); continue }
+        let by_mail = has(rules.mails, e.kind)
+        let open_ = false
+        for m in e.members {
+            for (scope, login) in ids { if binds(scope, e) && has(m.logins, login) { open_ = true } }
+            if by_mail && !m.email.is_empty() && has(mails, m.email) { open_ = true }
+        }
+        if open_ { out.push(project.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The caller's rights with the grants of the hosts. Together (`union`) the two lists add up; `host-only` leaves of the
+/// synced projects those that both lists hold, and there "everything" is a list, too.
+pub fn HostView.apply(h: HostView, move g: Grantee, now: f64) -> Grantee {
+    if !h.rules.on || (g.all && !h.rules.strict) { return g }
+    let given = host_grants(h.snap, h.rules, g.logins, now)
+    if !h.rules.strict {
+        for p in given { if has(h.names, p) && !has(g.projects, p) { g.projects.push(p.clone()) } }
+        return g
+    }
+    let keep_: Vec<str> = []
+    for p in h.names {
+        let synced = !h.known || has(h.synced, p) || h.snap.projects.contains(p)
+        if (g.all || has(g.projects, p)) && (!synced || has(given, p)) { keep_.push(p.clone()) }
+    }
+    g.all = false
+    g.projects = keep_
+    g
+}
+
+/// A file that is not there: `ki sync` never listed a project. One that cannot be read: nobody knows which are synced.
+priv fn read_synced(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let raw = match (try std.sys.Fs.read(path)) { .Ok(b) => std.text.from_utf8_lossy(b), .Err(e) => return if e.kind is .NotFound { .Some([]) } else { .None } }
+    let .Ok(f) = try std.json.decode<SyncedFile>(raw) else { return .None }
+    let out: Vec<str> = []
+    for r in f.projects { out.push(r.name.clone()) }
+    .Some(out)
+}
+
+pub fn HostView.new(move rules: HostRules) -> HostView { HostView { rules, snap: HostSnap { projects: std.Map.new<str, HostEntry>() } } }
+
+pub fn HostView.due(h: HostView, now: i64) -> bool { h.rules.on && now - h.read_at >= HOST_AGAIN }
+
+/// The answer of the hosts as it stands in the database now. What cannot be read counts as no answer, and the log says it once.
+pub fn HostView.refresh(mut h: HostView, mut c: pg.Conn, now: i64) needs { Log, std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
+    h.read_at = now
+    let wrong = ""
+    let none = HostSnap { projects: std.Map.new<str, HostEntry>() }
+    h.snap = try {
+        let r = ask(mut c, "SELECT value FROM host_access", [])?
+        if r.len() == 0 { wrong = "no answer of a host yet: KI_HOST_ACCESS=on belongs to the build, too"; none } else { std.json.decode<HostSnap>(r.s(0, 0))? }
+    } catch {
+        std.json.Bad { .. } => { wrong = "the answer of the hosts cannot be read"; none }
+        pg.Error.Server(s) => { wrong = "the answer of the hosts cannot be read (${s.message}): the view host_access is made by deploy/role.sh or setup.sh"; none }
+        _ => { wrong = "the database gave no answer of the hosts"; none }
+    }
+    if h.names.is_empty() || now - h.names_at >= NAMES_AGAIN {
+        let got: Option<Rows> = try { ask(mut c, "SELECT substr(collection, 4) FROM doc_documents WHERE active AND collection LIKE 'ki-%' UNION SELECT project FROM nodes WHERE build_id = (SELECT value::bigint FROM meta WHERE key = 'graph_build') AND project <> 'domain'", [])? }
+        if got is .Some(r) { h.names = []; h.names_at = now; for i in 0..r.len() { h.names.push(r.s(i, 0)) } }
+    }
+    if h.rules.strict {
+        match read_synced(h.rules.synced) {
+            .Some(l) => { h.synced = l; h.known = true }
+            .None => { h.synced = []; h.known = false; if wrong.is_empty() { wrong = "the list of synced projects cannot be read (KI_SYNCED): every project needs a grant of the host" } }
+        }
+    }
+    if wrong != h.said && !wrong.is_empty() { Log.line(.Warn, "host access: $wrong") }
+    h.said = wrong
+}
+
+/// No answer of the hosts can be had: nothing is open through them, and the next question tries again.
+pub fn HostView.lost(mut h: HostView) { h.snap = HostSnap { projects: std.Map.new<str, HostEntry>() }; h.read_at = 0 }
+
+pub fn HostView.facts(h: HostView, people: [Grantee], now: f64) -> HostFacts {
+    let f = HostFacts { on: h.rules.on, strict: h.rules.strict }
+    if !h.rules.on { return f }
+    if h.snap.ran is .Some(t) { f.ran = std.time.format_rfc3339(std.time.Timestamp { ns: t.to_i64() * 1_000_000_000 }) }
+    for (p, e) in h.snap.projects.entries() {
+        f.asked += 1
+        if !fresh(e, now, h.rules.stale) { f.stale.push(p.clone()) }
+        if !e.error.is_empty() { f.errors.push("$p: ${short(clean(e.error), 200)}") }
+    }
+    if !h.said.is_empty() { f.errors.push(h.said.clone()) }
+    f.stale.sort()
+    f.errors.sort()
+    for g in people { f.gifts.push(HostGift { name: g.name.clone(), projects: host_grants(h.snap, h.rules, g.logins, now) }) }
+    f
+}
+
+test "an account is read one way only" {
+    assert split_login("github:octocat") is .Some(("github", "octocat"))
+    assert split_login("bitbucket:557058:aa") is .Some(("bitbucket", "557058:aa"))
+    assert split_login("git.example.com:8443:ann") is .Some(("git.example.com:8443", "ann"))
+    assert split_login("[gitlab.com:8443]:ann") is .Some(("gitlab.com:8443", "ann"))
+    assert split_login("[gitlab]:ann") is .Some(("[gitlab]", "ann"))
+    for bad in ["octocat", "github:", "gitlab.com:8443:ann", "github:a:b", "[a:0]:x", "[a", "git.example.com:99999:ann", "a b:c", ":x"] { assert split_login(bad) is .None }
+    let (l, wrong) = read_logins(["GitHub:OctoCat", "github:octocat", "[git.example.com:8443]:ann", "Ann@Example.com", "[gitlab.com:8443]:ann"])
+    assert wrong.is_empty() && l == ["[gitlab.com:8443]:ann", "ann@example.com", "git.example.com:8443:ann", "github:octocat"]
+    assert read_logins(["github:octocat", "nobody"]).1 == "nobody"
+    assert is_mail("a.b+c@x-y.example") && !is_mail("a@b") && !is_mail("@b.c") && !is_mail("a@b..c") && !is_mail("github:a@b.c")
+}
+
+test "gitlab:ann is ann on gitlab.com only" {
+    let e = HostEntry { kind: "gitlab", host: "git.example.com" }
+    assert !binds("gitlab", e) && binds("git.example.com", e) && !binds("git.example.com:8443", e)
+    assert binds("gitlab", HostEntry { kind: "gitlab", host: "gitlab.com" }) && binds("[gitlab]", HostEntry { kind: "gitlab", host: "gitlab" }) && !binds("gitlab", HostEntry { kind: "gitlab", host: "gitlab" })
+    assert !binds("gitea", HostEntry { kind: "gitea", host: "" })
+}

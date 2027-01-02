@@ -33,6 +33,8 @@ GRANT CONNECT ON DATABASE "$NAME" TO ki_reader;
 GRANT USAGE ON SCHEMA ki TO ki_reader;
 GRANT SELECT ON ki.doc_documents, ki.doc_content, ki.doc_chunks, ki.doc_postings, ki.doc_lengths, ki.nodes, ki.edges, ki.code_files, ki.index_rows, ki.meta, ki.builds, ki.doc_words TO ki_reader;
 ALTER DEFAULT PRIVILEGES FOR ROLE "$USER_" IN SCHEMA ki GRANT SELECT ON TABLES TO ki_reader;
+-- who may read a repository on the code host: this one row, not the table, which holds other settings too
+DO \$\$ BEGIN IF to_regclass('ki.state_kv') IS NOT NULL THEN EXECUTE 'CREATE OR REPLACE VIEW ki.host_access AS SELECT value FROM ki.state_kv WHERE key = ''host_access'''; GRANT SELECT ON ki.host_access TO ki_reader; END IF; END \$\$;
 SQL
 grep -v '^KI_BLOOD_DB_PASSWORD=' .env > .env.new; echo "KI_BLOOD_DB_PASSWORD=$PASS" >> .env.new; cat .env.new > .env; rm .env.new
 

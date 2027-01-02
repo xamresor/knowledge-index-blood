@@ -43,6 +43,12 @@ pub fn Meter.charge(mut m: Meter, who_: str, lines: i64, files: [str], now: str)
     if was <= m.alert && is_now > m.alert { "user $who_ opened $is_now different code files in the hour ${m.hour}:00 UTC (alert above ${m.alert}; KI_CODE_FILES_ALERT)" } else { "" }
 }
 
+/// Nothing of this key is kept.
+pub fn Meter.forget(mut m: Meter, who_: str) needs { std.sys.Fs } {
+    let _ = m.files.remove(who_)
+    if m.now.lines.remove(who_) is .Some(_) && !m.file.is_empty() { let _ = try std.sys.Fs.write_atomic(m.file, std.json.encode(m.now)) }
+}
+
 /// Questions of each key in the running minute: one that floods waits, the others go on.
 pub struct Calls { limit: i64, minute: i64 = -1, seen: std.Map<str, i64> = std.Map.new() }
 

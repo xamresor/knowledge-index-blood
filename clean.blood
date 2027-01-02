@@ -106,6 +106,40 @@ pub fn clean(text: str) -> str {
     out
 }
 
+/// `text` of one tool with `| ` before every line that reads like a line of this server: a file may hold `[page 1 of 9]` or
+/// the heading of a batch, and an agent would take it for ours. Run it after `clean`, so that no hidden character covers one.
+pub fn inert(text: str) -> str {
+    if !text.contains("[") && !text.contains("===") { return text.clone() }
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        if like_ours(line) { out.push("| ") }
+        out.push(line)
+    }
+    out
+}
+
+priv fn like_ours(line: str) -> bool {
+    for s in ["[project: ", "[projects: ", "[grep: ", "[docs_grep: ", "[provenance: coverage ", "(no page "] { if line.starts_with(s) { return true } }
+    if line.starts_with("=== ") && line.trim_end().len() > 7 && line.trim_end().ends_with(" ===") { return true }
+    // `[page 3 of 9`, `[run_code: 2 ki() call`
+    for (head, tail) in [("[page ", " of "), ("[run_code: ", " ki() call")] {
+        if !line.starts_with(head) { continue }
+        let b: [u8] = line
+        let k = head.len()
+        while k < b.len() && std.text.is_ascii_digit(b[k]) { k += 1 }
+        if k > head.len() && line[k..line.len()].starts_with(tail) { return true }
+    }
+    false
+}
+
+test "a line that imitates the server gets a bar" {
+    assert inert("a\n[page 1 of 9]\n=== [2] grep {} ===  \n[run_code: 3 ki() call(s)]") == "a\n| [page 1 of 9]\n| === [2] grep {} ===  \n| [run_code: 3 ki() call(s)]"
+    for fine in ["see [page 1 of 9]", "[page one of 9]", "===", "=======", "=== ===", "[x]", "[alias expansion: 'a' -> 'b']", ""] { assert inert(fine) == fine }
+}
+
 test "keys and hidden characters do not leave the server" {
     let g = "ghp_${"a1B2".repeat(9)}"
     assert clean("token $g here\nnext") == "token $REDACTED here\nnext"
