@@ -125,6 +125,8 @@ pub fn Book.erase(mut b: Book, who: str) -> Result<i64, str> needs { std.sys.Fs 
                     if !e.note.is_empty() { e.note = ERASED }
                 }
                 if e.act != "call" && (e.about == who || e.about.starts_with("$who: ")) { mine = true; e.about = ERASED }
+                // somebody who was refused at the door has no name in the line yet, but the note says which account came
+                if e.note.starts_with("company account: $who: ") { mine = true; e.note = ERASED }
                 if mine { n += 1 }
                 let follows = !was.is_empty() && e.prev == was && was != prev
                 if follows { e.prev = prev.clone() }

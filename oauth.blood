@@ -1,0 +1,388 @@
+/// Sign-in of an agent through the browser: the program asks without a token, is told where to sign in, opens the browser,
+/// and the person comes in with the company account or with a key. The program gets tokens of its own (signins.blood).
+/// MCP authorization with OAuth 2.1: RFC 9728, RFC 8414, RFC 7591, PKCE S256, RFC 9207, rotation of refresh tokens.
+/// Only programs on the person's own computer: a code goes to localhost and nowhere else.
+/// Nothing is kept for a stranger. The registration of a program is its own id, and a sign-in that waits is in the browser.
+namespace kib
+
+priv const CODE_MARK: str = "kbc_"
+priv const CODE_LIFE: i64 = 300
+priv const TICKET_LIFE: i64 = 600
+priv const KEEP_MOST: u64 = 200
+
+/// What a program asked for, checked.
+pub struct Wish { client: str, app: str, redirect: str, state: str, challenge: str }
+/// Somebody came back from the company account and has not said yes yet.
+pub struct Ticket { sum: str, caller: Caller, wish: Wish, at: i64 }
+/// `used`: the sign-in this code made.
+pub struct Code { sum: str, caller: Caller, wish: Wish, at: i64, used: str }
+pub struct Gate { on: bool, public: str, wrong: str, tickets: Vec<Ticket>, codes: Vec<Code> }
+
+/// On when KI_PUBLIC_URL says where people open this server. The address never comes from a request.
+pub fn Gate.read(folder: str) -> Gate needs { std.sys.Env } {
+    let g = Gate { on: false, public: "", wrong: "", tickets: [], codes: [] }
+    let public = (std.sys.Env.var_non_empty("KI_PUBLIC_URL") ?? "").trim().clone()
+    while public.ends_with("/") { public = public[0..public.len() - 1].clone() }
+    if folder.is_empty() || public.is_empty() || !switch("KI_OAUTH", true) { return g }
+    if !office.safe_address(public) { g.wrong = "KI_PUBLIC_URL must be an https address (http only for localhost)"; return g }
+    if parted(public, "://").1.contains("/") { g.wrong = "KI_PUBLIC_URL must be a host of its own, without a path"; return g }
+    g.public = public
+    g.on = true
+    g
+}
+
+/// What a refusal without a good token says.
+pub fn Gate.hail(g: Gate, sent: bool) -> str {
+    if !g.on { return "Bearer" }
+    "Bearer ${if sent { "error=\"invalid_token\", " } else { "" }}resource_metadata=\"${g.public}/.well-known/oauth-protected-resource/mcp\""
+}
+
+pub fn oauth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_with_plan(.Get, "/.well-known/oauth-protected-resource", 30, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Get, "/.well-known/oauth-protected-resource/mcp", 31, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Get, "/.well-known/oauth-authorization-server", 32, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/register", 33, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Get, "/authorize", 34, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/authorize", 35, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Get, "/authorize/sso", 36, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/token", 37, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Get, "/authorize/style.css", 38, http.BodyPlan.Worker {})?
+}
+
+// -------------------------------------------------------------------------------- the program
+
+/// `http://localhost:PORT/path` and nothing that two readers could take for two places: host, port, the rest.
+pub fn at_home(uri: str) -> Option<(str, str, str)> {
+    if uri.len() > 512 || !uri.starts_with("http://") { return .None }
+    let b: [u8] = uri
+    for c in b { if c <= 32 || c >= 127 || c == '\\' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '#' { return .None } }
+    let end = 7
+    while end < b.len() && b[end] != '/' && b[end] != '?' { end += 1 }
+    let whole = std.text.lower(uri[7..end])
+    for h in ["localhost", "127.0.0.1", "[::1]"] {
+        if !whole.starts_with(h) { continue }
+        let port = whole[h.len()..whole.len()].clone()
+        if port.is_empty() { return .Some((h.clone(), "", uri[end..uri.len()].clone())) }
+        if !port.starts_with(":") || port.len() < 2 || port.len() > 6 { return .None }
+        let n: Option<i64> = try std.num.parse_i64(port[1..port.len()].clone())
+        for c in port[1..port.len()].chars() { if c < 48 || c > 57 { return .None } }
+        if (n ?? 0) < 1 || (n ?? 0) > 65_535 { return .None }
+        return .Some((h.clone(), port, uri[end..uri.len()].clone()))
+    }
+    .None
+}
+
+/// The port may be another one at every start of a program (RFC 8252), the host and the path may not.
+priv fn same_door(a: str, b: str) -> bool { match (at_home(a), at_home(b)) { (.Some((h, _, p)), .Some((k, _, q))) => h == k && p == q, _ => false } }
+
+/// What a program said about itself at the registration is its id. Anybody may register, so there is nothing to sign.
+@derive(std.Json)
+priv struct App { n: str, u: Vec<str> }
+
+priv fn app_id(a: App) -> str { "ki-${std.enc.base64_str(std.json.encode(a), .UrlNoPad)}" }
+
+priv fn app_of(id: str) -> Option<App> {
+    if id.len() > 1600 || !id.starts_with("ki-") { return .None }
+    let got: Option<App> = try { std.json.decode<App>(std.text.from_utf8(std.enc.base64_decode_vec(id[3..id.len()].clone(), .UrlNoPad)?)?)? }
+    let .Some(a) = got else { return .None }
+    if a.u.is_empty() || a.u.len() > 10 || a.n != app_name(a.n) { return .None }
+    for u in a.u { if at_home(u) is .None { return .None } }
+    .Some(a)
+}
+
+priv fn app_name(said: str) -> str {
+    let out = ""
+    for c in clean(said).chars() { if c >= 32 && c != 127 { std.text.push_char(mut out, c) } }
+    short(out.trim().clone(), 60)
+}
+
+@derive(std.Json)
+priv struct OauthError { error: str, error_description: str }
+priv fn bad(code: u16, error: str, text: str) -> http.Response { http.Response.json(code, OauthError { error: error.clone(), error_description: text.clone() }).with_header("Cache-Control", "no-store") }
+
+@derive(std.Json)
+priv struct Registered { client_id: str, client_name: str, redirect_uris: Vec<str>, client_id_issued_at: i64, token_endpoint_auth_method: str, grant_types: Vec<str>, response_types: Vec<str> }
+
+priv fn register(body: [u8]) -> http.Response needs { std.sys.Clock } {
+    if body.len() > 8000 { return bad(400, "invalid_client_metadata", "too long") }
+    let got: Option<std.json.Value> = try { std.json.Value.parse(std.text.from_utf8(body.to_vec())?)? }
+    let .Some(v) = got else { return bad(400, "invalid_client_metadata", "send a JSON object") }
+    let uris: Vec<str> = []
+    if v.get_view("redirect_uris") is .Some(l) && l.is_array() { for i in 0..std.num.min(l.len(), 11) { uris.push(match l.at_view(i) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" }) } }
+    if uris.is_empty() || uris.len() > 10 { return bad(400, "invalid_redirect_uri", "redirect_uris: 1 to 10 addresses") }
+    for u in uris { if at_home(u) is .None { return bad(400, "invalid_redirect_uri", "only http addresses of localhost, 127.0.0.1 or [::1]: a program on the person's own computer") } }
+    let name = match v.get_view("client_name") { .Some(x) => app_name(x.as_str() ?? ""), .None => "" }
+    let id = app_id(App { n: name.clone(), u: uris.clone() })
+    if app_of(id) is .None { return bad(400, "invalid_client_metadata", "the addresses are too long together") }
+    http.Response.json(201, Registered { client_id: id, client_name: name, redirect_uris: uris, client_id_issued_at: seconds(), token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }).with_header("Cache-Control", "no-store")
+}
+
+// -------------------------------------------------------------------------------- what it asks
+
+/// `redirect` is empty when the program itself is not good, and then nobody is sent anywhere.
+priv struct Refusal { redirect: str, state: str, error: str, text: str }
+
+priv fn no(redirect: str, state: str, error: str, text: str) -> Result<Wish, Refusal> { .Err(Refusal { redirect: redirect.clone(), state: state.clone(), error: error.clone(), text: text.clone() }) }
+
+priv fn ours(public: str, resource: str) -> bool {
+    let r = std.text.lower(resource)
+    let p = std.text.lower(public)
+    r.is_empty() || r == p || r == "$p/" || r == "$p/mcp"
+}
+
+priv fn wish_of(a: [(str, str)], public: str) -> Result<Wish, Refusal> {
+    let client = office.field(a, "client_id")
+    let redirect = office.field(a, "redirect_uri")
+    let state = office.field(a, "state")
+    let .Some(app) = app_of(client) else { return .Err(Refusal { redirect: "", state: "", error: "invalid_client", text: "This program is not registered here. Start the sign-in again from the program." }) }
+    let known_ = false
+    for u in app.u { if same_door(u, redirect) { known_ = true } }
+    if !known_ { return .Err(Refusal { redirect: "", state: "", error: "invalid_request", text: "The program asks to be answered at an address it did not register." }) }
+    if state.len() > 600 { return no(redirect, "", "invalid_request", "state is longer than 600 characters") }
+    if office.field(a, "response_type") != "code" { return no(redirect, state, "unsupported_response_type", "response_type must be code") }
+    let challenge = office.field(a, "code_challenge")
+    if office.field(a, "code_challenge_method") != "S256" || challenge.len() != 43 { return no(redirect, state, "invalid_request", "PKCE with S256 is required") }
+    if !ours(public, office.field(a, "resource")) { return no(redirect, state, "invalid_target", "the resource is $public/mcp") }
+    .Ok(Wish { client, app: if app.n.is_empty() { "a program without a name" } else { app.n.clone() }, redirect, state, challenge })
+}
+
+/// The same wish as one line, for a form or a cookie. It is checked again when it comes back.
+priv fn line_of(w: Wish) -> str {
+    office.query([("response_type", "code"), ("client_id", w.client.clone()), ("redirect_uri", w.redirect.clone()), ("state", w.state.clone()), ("code_challenge", w.challenge.clone()), ("code_challenge_method", "S256")])
+}
+
+priv fn back_to(redirect: str, state: str, public: str, more: [(str, str)]) -> str {
+    let all = more.to_vec()
+    if !state.is_empty() { all.push(("state", state.clone())) }
+    all.push(("iss", public.clone()))
+    "$redirect${if redirect.contains("?") { "&" } else { "?" }}${office.query(all)}"
+}
+
+// -------------------------------------------------------------------------------- the pages
+
+priv fn sheet(code: u16, title: str, move body: html.Html, go: str) -> http.Response {
+    let jump = if go.is_empty() { html"" } else { let to = "0;url=$go"; html"<meta http-equiv=\"refresh\" content=\"$to\">" }
+    office.guarded(http.Response.html(code, html"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\">$jump<title>$title · $NAME</title><link rel=\"stylesheet\" href=\"/authorize/style.css\"></head><body><main class=\"login\"><h1>$NAME</h1>$body</main></body></html>"))
+}
+
+priv fn sorry_page(code: u16, text: str) -> http.Response { sheet(code, "Sign in", html"<p class=\"note bad\" role=\"alert\">$text</p>", "") }
+
+/// A page and not a redirect: a browser does not follow one from a form of a guarded page to another address.
+priv fn go_on(to: str) -> http.Response { sheet(200, "Signed in", html"<p>You are signed in. You can close this page and go back to the program.</p><p><a class=\"main\" href=\"$to\">Go back to the program</a></p>", to) }
+
+priv fn refuse(r: Refusal, public: str) -> http.Response {
+    if r.redirect.is_empty() { return sorry_page(400, r.text) }
+    office.goto(back_to(r.redirect, r.state, public, [("error", r.error.clone()), ("error_description", r.text.clone())]))
+}
+
+/// Who asks, and where the answer goes.
+priv fn who_asks(w: Wish) -> html.Html {
+    let app = w.app.clone()
+    let place = match at_home(w.redirect) { .Some((h, p, _)) => "$h$p", .None => "" }
+    html"<p>A program on this computer that calls itself <b>$app</b> wants to read $NAME in your name. It will see what you may see.</p><p class=\"muted\">Go on only if you started this yourself just now. The answer goes to $place.</p>"
+}
+
+priv fn ask_page(d: office.Doors, mapped: bool, w: Wish, public: str, why: str) -> http.Response {
+    let line = line_of(w)
+    let top = who_asks(w)
+    let note_ = office.note(why, true)
+    let by_account: bool = mapped && d.sso is .Some(_)
+    let button = if by_account { let l = match d.sso { .Some(s) => s.label.clone(), .None => "" }; let go = "/authorize/sso?$line"; html"<p><a class=\"main\" href=\"$go\">Sign in with $l</a></p>" } else { html"" }
+    let or = if by_account && d.local { html"<p class=\"muted or\">or with a key</p>" } else { html"" }
+    let key = if d.local { html"<form method=\"post\" action=\"/authorize\"><input type=\"hidden\" name=\"ask\" value=\"$line\"><label for=\"key\">Your key</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"off\" required><button class=\"main\">Allow</button></form>" } else { html"" }
+    let none = if !by_account && !d.local { html"<p class=\"note bad\">Nobody can sign in here: the owner of this server switched off keys and named no groups of the company account.</p>" } else { html"" }
+    let no = back_to(w.redirect, w.state, public, [("error", "access_denied")])
+    sheet(if why.is_empty() { 200 } else { 401 }, "Sign in", html"$note_$top$button$or$key$none<p><a href=\"$no\">Do not allow</a></p>", "")
+}
+
+// -------------------------------------------------------------------------------- the way through
+
+pub fn oauth(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: http.Request, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>) -> http.Response
+    needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto }
+{
+    let (on, public, mapped) = std.sync.Shared.with_mutex(bureau) { mut b => (b.gate.on, b.gate.public.clone(), !b.people.groups.rows.is_empty()) }
+    if !on { return http.Response.text(404, "sign-in through the browser is off on this server: come with a key") }
+    if route == 30 || route == 31 { return http.Response.json(200, Resource { resource: "$public/mcp", authorization_servers: [public.clone()], bearer_methods_supported: ["header"], resource_name: NAME.clone() }) }
+    if route == 32 { return http.Response.json(200, About { issuer: public.clone(), authorization_endpoint: "$public/authorize", token_endpoint: "$public/token", registration_endpoint: "$public/register", response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"], authorization_response_iss_parameter_supported: true }) }
+    if route == 33 { return register(req.body_bytes()) }
+    if route == 37 { return token(bureau, req, public) }
+    if route == 38 { return http.Response.text(200, office.STYLE.clone()).with_content_type("text/css; charset=utf-8").with_header("Cache-Control", "max-age=300").with_header("X-Content-Type-Options", "nosniff") }
+    if route == 35 { return answered(bureau, req, doors, public, mapped) }
+    let w = match wish_of(pairs_of(req.query()), public) { .Ok(w) => w, .Err(r) => return refuse(r, public) }
+    let d = std.sync.Shared.with_mutex(doors) { mut d => d.shown() }
+    if route == 34 { return ask_page(d, mapped, w, public, "") }
+    if !mapped || d.sso is .None { return ask_page(d, mapped, w, public, "The company account does not open this.") }
+    let line = line_of(w)
+    // a browser keeps 4096 characters in a cookie
+    if line.len() > 2800 { return sorry_page(400, "The program asks with an address that is too long.") }
+    let there = office.sso_start(doors, NAME, ADMIN, line)
+    if there.status == 303 { there } else { ask_page(d, mapped, w, public, "The sign-in server of the company does not answer just now.") }
+}
+
+@derive(std.Json)
+priv struct Resource { resource: str, authorization_servers: Vec<str>, bearer_methods_supported: Vec<str>, resource_name: str }
+@derive(std.Json)
+priv struct About { issuer: str, authorization_endpoint: str, token_endpoint: str, registration_endpoint: str, response_types_supported: Vec<str>, grant_types_supported: Vec<str>, code_challenge_methods_supported: Vec<str>, token_endpoint_auth_methods_supported: Vec<str>, authorization_response_iss_parameter_supported: bool }
+
+/// Back from the company account, for an agent. The yes is asked after the sign-in: a provider that knows the browser lets it
+/// through without a word, so a foreign page could have begun this.
+pub fn agent_back(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, req: http.Request, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, line: str) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } {
+    let got = office.sso_account(doors, req.header("Cookie") ?? "", pairs_of(req.query()))
+    let (on, public) = std.sync.Shared.with_mutex(bureau) { mut b => (b.gate.on, b.gate.public.clone()) }
+    if !on { return sorry_page(404, "Sign-in through the browser is off on this server.") }
+    let w = match wish_of(http.Form.parse(line), public) { .Ok(w) => w, .Err(r) => return refuse(r, public) }
+    let (why, note_) = match got {
+        .Ok(p) => {
+            let c = Caller { who: p.name.clone(), key: "", groups: p.groups.clone() }
+            let made: Result<str, str> = std.sync.Shared.with_mutex(bureau) { mut b => {
+                if b.people.behind(c) is .None { .Err("") } else if office.new_secret() is .Some(s) {
+                    let now = seconds()
+                    b.gate.tickets.retain({ t => now - t.at < TICKET_LIFE })
+                    if b.gate.tickets.len() >= KEEP_MOST { let _ = try b.gate.tickets.remove(0) }
+                    b.gate.tickets.push(Ticket { sum: office.sha(s), caller: c.clone(), wish: w.clone(), at: now })
+                    .Ok(s)
+                } else { .Err("The server has no random numbers just now.") }
+            } }
+            match made {
+                .Ok(ticket) => {
+                    let top = who_asks(w)
+                    let name = p.name.clone()
+                    let no = back_to(w.redirect, w.state, public, [("error", "access_denied")])
+                    return sheet(200, "Allow?", html"$top<p>You are <b>$name</b>.</p><form method=\"post\" action=\"/authorize\"><input type=\"hidden\" name=\"ticket\" value=\"$ticket\"><button class=\"main\">Allow</button></form><p><a href=\"$no\">Do not allow</a></p>", "")
+                }
+                .Err(x) => (if x.is_empty() { "None of your groups opens anything here. Ask the owner of this server." } else { x.clone() }, "${p.name}: no group of this account opens anything")
+            }
+        }
+        .Err(x) => (x.page.clone(), x.note.clone())
+    }
+    std.sync.Shared.with_mutex(bureau) { mut b => stranger(mut b, "company account: ${short(clean(note_), 200)}") }
+    sorry_page(403, why)
+}
+
+/// At most 20 such lines a minute, so a stranger cannot fill the journal.
+priv fn stranger(mut b: Bureau, why: str) needs { Log, std.sys.Fs, std.sys.Clock } {
+    Log.line(.Warn, "sign-in of an agent was refused: $why")
+    if b.hall.full() { return }
+    b.hall.wrong_key()
+    b.note(act_of("?", "signin", "", false, why))
+}
+
+/// The form: a key, or the yes of somebody who came with the company account.
+priv fn answered(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, req: http.Request, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, public: str, mapped: bool) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.body_bytes().len() > 12_000 { return sorry_page(400, "This form is too long.") }
+    let sent = pairs_of(req.body_bytes())
+    let now = seconds()
+    let ticket = office.field(sent, "ticket")
+    if !ticket.is_empty() {
+        let given = office.sha(ticket)
+        let to: Result<str, str> = std.sync.Shared.with_mutex(bureau) { mut b => {
+            let hit: Option<Ticket> = .None
+            for t in b.gate.tickets { if std.crypto.ct_eq(t.sum, given) && now - t.at < TICKET_LIFE { hit = .Some(t.clone()) } }
+            b.gate.tickets.retain({ t => t.sum != given })
+            match hit { .Some(t) => code_for(mut b, t.caller, t.wish, public, now), .None => .Err("This page is too old. Start the sign-in again from the program.") }
+        } }
+        return match to { .Ok(x) => go_on(x), .Err(why) => sorry_page(403, why) }
+    }
+    let w = match wish_of(http.Form.parse(office.field(sent, "ask")), public) { .Ok(w) => w, .Err(r) => return sorry_page(400, r.text) }
+    let d = std.sync.Shared.with_mutex(doors) { mut d => d.shown() }
+    if !d.local { return ask_page(d, mapped, w, public, "Sign-in with a key is switched off on this server.") }
+    let key = office.field(sent, "key").trim().clone()
+    let to: Result<str, str> = std.sync.Shared.with_mutex(bureau) { mut b => {
+        // a token of another sign-in is no key: a program could make itself a sign-in that nobody sees
+        let g = if key.starts_with(ACCESS_MARK) { Option<Grantee>.None } else { b.people.find("Bearer $key") }
+        match g {
+            .Some(x) => code_for(mut b, Caller { who: x.name.clone(), key: x.sha256.clone(), groups: [] }, w, public, now)
+            .None => { stranger(mut b, "unknown key"); .Err("This key does not open anything here.") }
+        }
+    } }
+    match to { .Ok(x) => go_on(x), .Err(why) => ask_page(d, mapped, w, public, why) }
+}
+
+priv fn code_for(mut b: Bureau, c: Caller, w: Wish, public: str, now: i64) -> Result<str, str> needs { std.sys.Random } {
+    let .Some(s) = office.new_secret() else { return .Err("The server has no random numbers just now.") }
+    let code = "$CODE_MARK$s"
+    b.gate.codes.retain({ x => now - x.at < CODE_LIFE })
+    if b.gate.codes.len() >= KEEP_MOST { let _ = try b.gate.codes.remove(0) }
+    b.gate.codes.push(Code { sum: office.sha(code), caller: c.clone(), wish: w.clone(), at: now, used: "" })
+    .Ok(back_to(w.redirect, w.state, public, [("code", code)]))
+}
+
+// -------------------------------------------------------------------------------- tokens
+
+@derive(std.Json)
+priv struct Given { access_token: str, token_type: str, expires_in: i64, refresh_token: str }
+
+priv fn token(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, req: http.Request, public: str) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if req.body_bytes().len() > 8000 { return bad(400, "invalid_request", "too long") }
+    let a = pairs_of(req.body_bytes())
+    let client = office.field(a, "client_id")
+    if app_of(client) is .None { return bad(401, "invalid_client", "register first") }
+    if !ours(public, office.field(a, "resource")) { return bad(400, "invalid_target", "the resource is $public/mcp") }
+    let now = seconds()
+    match office.field(a, "grant_type") {
+        "authorization_code" => std.sync.Shared.with_mutex(bureau) { mut b => by_code(mut b, a, client, now) }
+        "refresh_token" => std.sync.Shared.with_mutex(bureau) { mut b => by_refresh(mut b, office.field(a, "refresh_token"), client, now) }
+        _ => bad(400, "unsupported_grant_type", "authorization_code or refresh_token")
+    }
+}
+
+priv fn given(b: Bureau, t: NewTokens) -> http.Response {
+    http.Response.json(200, Given { access_token: t.access.clone(), token_type: "Bearer", expires_in: b.people.seats.ttl, refresh_token: t.refresh.clone() }).with_header("Cache-Control", "no-store")
+}
+priv fn gone(text: str) -> http.Response { bad(400, "invalid_grant", text) }
+priv fn busy() -> http.Response { bad(503, "temporarily_unavailable", "the sign-in cannot be saved on the server: try again later") }
+
+priv fn by_code(mut b: Bureau, a: [(str, str)], client: str, now: i64) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let sum = office.sha(office.field(a, "code"))
+    let at: Option<u64> = .None
+    for i in 0..b.gate.codes.len() { if std.crypto.ct_eq(b.gate.codes[i].sum, sum) && now - b.gate.codes[i].at < CODE_LIFE { at = .Some(i) } }
+    let .Some(i) = at else { return gone("this code is not known or too old") }
+    let c = b.gate.codes[i].clone()
+    if !c.used.is_empty() {
+        // a code that comes twice was seen by somebody else: what it gave ends, too
+        let _ = try b.gate.codes.remove(i)
+        if !b.people.seats.end(c.used) { return busy() }
+        b.note(act_of(c.caller.who, "signin.end", c.wish.app, false, "a code was used twice"))
+        return gone("this code was used already, and its sign-in has ended")
+    }
+    let proof = office.field(a, "code_verifier")
+    let right = proof.len() >= 43 && proof.len() <= 128 && std.crypto.ct_eq(std.enc.base64_str(std.crypto.sha256(proof), .UrlNoPad), c.wish.challenge)
+    if c.wish.client != client || office.field(a, "redirect_uri") != c.wish.redirect || !right { let _ = try b.gate.codes.remove(i); return gone("the code is for another program, address or verifier") }
+    if b.people.behind(c.caller) is .None { let _ = try b.gate.codes.remove(i); return gone("this person may not come in any more") }
+    let .Some((t, id)) = b.people.seats.begin(c.caller, client, c.wish.app, now) else { return busy() }
+    b.gate.codes[i].used = id
+    b.note(act_of(c.caller.who, "signin", c.wish.app, true, if c.caller.key.is_empty() { "an agent, through the browser, company account" } else { "an agent, through the browser, with a key" }))
+    Log.line(.Info, "${c.caller.who} signed in ${short(c.wish.app, 60)} through the browser")
+    given(b, t)
+}
+
+priv fn by_refresh(mut b: Bureau, refresh: str, client: str, now: i64) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    b.people.seats.refresh()
+    if b.people.seats.shut { return busy() }
+    if b.people.seats.family(refresh) is .Some(x) { if b.people.behind(Caller { who: x.who.clone(), key: x.key.clone(), groups: x.groups.clone() }) is .None { return gone("this person may not come in any more") } }
+    match b.people.seats.renew(refresh, client, now) {
+        .Done(t) => given(b, t)
+        .Busy => busy()
+        .No => gone("this token is not known or has ended: sign in again")
+        .Twice(name) => {
+            b.note(act_of(name, "signin.end", "", false, "a refresh token was used twice: somebody has a copy"))
+            Log.line(.Warn, "$name: a refresh token was used twice")
+            gone("this token was used already: sign in again")
+        }
+    }
+}
+
+test "only an address of this computer" {
+    for good in ["http://localhost:3118/callback", "http://127.0.0.1/cb", "http://[::1]:80/x?a=1", "http://LOCALHOST:1", "http://localhost"] { assert at_home(good) is .Some(_) }
+    for evil in ["https://localhost/x", "http://localhost.evil.com/", "http://localhost@evil.com/", "http://evil.com\\@localhost/", "http://localhost:1@evil.com/", "http://localhost:/x", "http://localhost:0/", "http://localhost:99999/", "http://localhost:+80/", "http://localhost:8a/", "http://127.0.0.1.evil.com/", "http://localhost/#x", "http://localhost/ x", "http://localhost/\"><b>", "http://192.168.0.5/", "javascript:alert(1)", ""] { assert at_home(evil) is .None }
+    assert same_door("http://localhost:1/cb", "http://localhost:2/cb")
+    assert !same_door("http://localhost:1/cb", "http://localhost:1/other")
+    assert !same_door("http://localhost:1/cb", "http://127.0.0.1:1/cb")
+}
+
+test "a program is its own id" {
+    let id = app_id(App { n: "Claude Code", u: ["http://localhost:1/cb"] })
+    let .Some(a) = app_of(id) else { assert false; return }
+    assert a.n == "Claude Code"
+    for evil in ["", "ki-", "ki-e30", "x$id", app_id(App { n: "a", u: ["https://evil.com/"] }), app_id(App { n: "a\nb", u: ["http://localhost/"] }), app_id(App { n: "a", u: [] })] { assert app_of(evil) is .None }
+}

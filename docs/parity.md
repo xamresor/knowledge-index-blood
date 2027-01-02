@@ -97,8 +97,15 @@ Python has these in `contrib/users` and `bin/host_access.py`. The first comparis
 | a key that sees everything, in `host-only` | differs | it is cut like the others, and so no longer counts as one that sees everything: the whole text of an error and the number of aliases are not for it |
 | a change of rights at the host as an audit event | left out | Python writes it when it asks the hosts; the page here shows the state |
 | single sign-on for the admin pages: `KI_SSO`, `KI_SSO_ISSUER`, `KI_SSO_CLIENT_ID`, `KI_SSO_CLIENT_SECRET`, `KI_SSO_EMAIL_DOMAINS`, `KI_SSO_LABEL`, `KI_SSO_SCOPES`, `KI_SSO_GROUPS_CLAIM`, `KI_SSO_TRUST_EMAIL`, `KI_LOCAL_LOGIN`, `KI_PUBLIC_URL` | same | |
-| rights from the groups of the company account: `KI_SSO_GROUPS`, `KI_SSO_GROUPS_FILE`, `KI_SSO_EMAIL_CLAIM`, `KI_SSO_ONLY` | missing | here the account opens the admin pages only |
-| sign-in of an agent through the browser: `KI_OAUTH`, `KI_OAUTH_*` | missing | an agent comes with a key |
+| rights from the groups of the company account: `KI_SSO_GROUPS`, `KI_SSO_GROUPS_FILE`, `KI_SSO_EMAIL_CLAIM` | ported | the same writing. The map is asked at every question and not only at the sign-in; the groups of a person are those of the last sign-in in both |
+| `KI_SSO_ONLY` | left out | it switches passwords off, and there are none here |
+| `KI_SSO_ADMINS`, `KI_SSO_VIEWERS` | differs | only here: addresses and groups that open the admin pages, beside the map |
+| sign-in of an agent through the browser: `KI_OAUTH`, `KI_OAUTH_TOKEN_TTL`, `KI_OAUTH_REUSE` | ported | here it needs `KI_PUBLIC_URL`; Python can build the address from a request |
+| how long a sign-in lasts: `KI_OAUTH_REFRESH_DAYS` | differs | here 7 days from the sign-in with the company account, and a sign-in with a key has no end of its own. In Python each refresh token has its days, and the usual value is no end |
+| `KI_OAUTH_SPENT_DAYS` | left out | a used refresh token is known as long as its sign-in lives |
+| `KI_OAUTH_SEAL_KEY` | left out | the file of Python holds sealed tokens, the one here sums only |
+| `KI_OAUTH_MAX_CLIENTS`, `KI_OAUTH_MAX_URIS`, `KI_OAUTH_MAX_URI_LENGTH`, `KI_OAUTH_MAX_TXNS`, `KI_OAUTH_TXNS_PER_CLIENT`, `KI_OAUTH_TXNS_PER_ADDRESS`, `KI_OAUTH_CLIENT_DAYS`, `KI_OAUTH_AUTHORIZE_LIMIT`, `KI_OAUTH_REGISTER_LIMIT`, `KI_OAUTH_REGISTER_LIMIT_ALL` | left out | limits of lists that are not kept here. A program has 10 addresses of 512 signs at most |
+| `KI_OAUTH_TOKENS_PER_CLIENT` | differs | 50 for each sign-in and 20 sign-ins for each person, not a setting |
 | users with a password and mail: `KI_SMTP_*`, `KI_RESET_PER_DAY`, `KI_SIGNIN_IDLE_DAYS`, `KI_ADMINS`, `KI_ADMIN_SESSION_IDLE`, `KI_LOGIN_LIMIT`, `KI_LOGIN_LIMIT_ALL`, `KI_LOGIN_WINDOW` | left out | here a person has a key; a page session ends after an hour without a click |
 | users made by the company directory: `KI_SCIM_TOKEN` | missing | |
 | rights from a program of your own: `KI_PERMISSION_URL`, `KI_LOGIN_URL`, `KI_PUBLIC_LOGIN_URL`, `KI_LOGIN_ENV`, `KI_LOGIN_TIMEOUT`, `KI_HOOK_HEADERS`, `KI_AUTH_*`, `KI_URL`, `KI_TOKEN` | missing | |

@@ -5,7 +5,7 @@
 services:
   blood:
     build: ${KI_BLOOD_DIR:-./ki-blood}
-    image: ki-blood:0.4.0
+    image: ki-blood:0.5.0
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -71,6 +71,15 @@ services:
       KI_SSO_SCOPES: ${KI_BLOOD_SSO_SCOPES:-}
       KI_SSO_GROUPS_CLAIM: ${KI_BLOOD_SSO_GROUPS_CLAIM:-}
       KI_SSO_TRUST_EMAIL: ${KI_BLOOD_SSO_TRUST_EMAIL:-off}
+      KI_SSO_EMAIL_CLAIM: ${KI_BLOOD_SSO_EMAIL_CLAIM:-}
+      # what the groups of the company account open: ki-admins=*:admin; ki-dev=api,web; contractors=api:no-source
+      KI_SSO_GROUPS: ${KI_BLOOD_SSO_GROUPS:-}
+      KI_SSO_GROUPS_FILE: ${KI_BLOOD_SSO_GROUPS_FILE:-}    # the same as TOML, e.g. /etc/kib/groups.toml
+      # agents sign in through the browser; does nothing until KI_BLOOD_PUBLIC_URL is set
+      KI_OAUTH: ${KI_BLOOD_OAUTH:-on}
+      KI_OAUTH_TOKEN_TTL: ${KI_BLOOD_OAUTH_TOKEN_TTL:-}    # seconds, 8 hours
+      KI_OAUTH_REFRESH_DAYS: ${KI_BLOOD_OAUTH_REFRESH_DAYS:-}   # a sign-in with the company account, 7 days; 0: no end
+      KI_OAUTH_REUSE: ${KI_BLOOD_OAUTH_REUSE:-}            # log: a token used twice is written down and ends nothing
     volumes:
       - ki-blood-state:/var/lib/kib
       - ${KI_BLOOD_DIR:-./ki-blood}/access:/etc/kib:ro

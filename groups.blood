@@ -1,0 +1,109 @@
+/// Rights from the groups of the company account: KI_SSO_GROUPS and KI_SSO_GROUPS_FILE, in the writing of the Python server.
+namespace kib
+
+pub struct GroupRow { group: str, projects: Vec<str>, admin: bool, source: bool }
+/// `wrong`: the settings cannot be read, and then no group opens anything.
+pub struct GroupMap { rows: Vec<GroupRow>, wrong: str }
+pub struct GroupRights { projects: Vec<str>, admin: bool, source: bool }
+
+pub fn GroupMap.none() -> GroupMap { GroupMap { rows: [], wrong: "" } }
+
+/// `ki-admins=*:admin; ki-dev=api,web; contractors=api:no-source`. The second value says what is wrong.
+pub fn read_groups(text: str) -> (Vec<GroupRow>, str) {
+    let out: Vec<GroupRow> = []
+    for raw in text.replace("\n", ";").split(";") {
+        let entry = raw.trim().clone()
+        if entry.is_empty() || entry.starts_with("#") { continue }
+        let (group, rest, found) = parted(entry, "=")
+        if !found || group.trim().is_empty() { return ([], "KI_SSO_GROUPS: '${short(entry, 60)}' is not group=projects") }
+        let cut_ = rest.len()
+        for i in 0..rest.len() { if rest.byte(i) == 58 { cut_ = i } }
+        let admin = false
+        let source = true
+        if cut_ < rest.len() {
+            for f in rest[cut_ + 1..rest.len()].clone().split(",") {
+                match std.text.lower(f.trim()) { "" => {}, "admin" => admin = true, "no-source" => source = false, x => return ([], "KI_SSO_GROUPS: unknown flag '${short(x, 40)}' (admin, no-source)") }
+            }
+        }
+        put_group(mut out, GroupRow { group: std.text.lower(group.trim()), projects: std.text.split_whitespace(rest[0..cut_].clone().replace(",", " ")), admin, source })
+    }
+    (out, "")
+}
+
+priv fn put_group(mut all: Vec<GroupRow>, move r: GroupRow) { all.retain({ x => x.group != r.group }); all.push(r) }
+
+@derive(std.Json)
+priv struct GroupSpec { projects: Option<std.json.Value> = .None, admin: bool = false, no_source: bool = false }
+@derive(std.Json)
+priv struct GroupFile { groups: std.Map<str, GroupSpec> = std.Map.new() }
+
+/// The TOML file: `[groups."name"]` with `projects`, `admin`, `no_source`.
+pub fn read_group_file(text: str) -> (Vec<GroupRow>, str) {
+    let doc: Option<toml.Value> = try toml.parse(text)
+    let .Some(d) = doc else { return ([], "KI_SSO_GROUPS_FILE is not a TOML file") }
+    let got: Option<GroupFile> = try std.json.decode<GroupFile>(toml.encode_json(d, false))
+    let .Some(f) = got else { return ([], "KI_SSO_GROUPS_FILE: a group has projects, admin = true or false, no_source = true or false") }
+    let out: Vec<GroupRow> = []
+    for (name, spec) in f.groups.entries() {
+        let projects: Vec<str> = []
+        if spec.projects is .Some(v) {
+            let bad = "KI_SSO_GROUPS_FILE: projects of '${short(name, 60)}' must be \"*\" or a list of names"
+            if v.is_array() {
+                for i in 0..v.len() { match v.at_view(i) { .Some(x) => match x.as_str() { .Some(s) => projects.push(s.clone()), .None => return ([], bad) }, .None => return ([], bad) } }
+            } else if (v.as_str() ?? "") == "*" { projects.push("*") } else { return ([], bad) }
+        }
+        put_group(mut out, GroupRow { group: std.text.lower(name.trim()), projects, admin: spec.admin, source: !spec.no_source })
+    }
+    (out, "")
+}
+
+pub fn GroupMap.read() -> GroupMap needs { std.sys.Env, std.sys.Fs } {
+    let (rows, wrong) = read_groups(std.sys.Env.var_non_empty("KI_SSO_GROUPS") ?? "")
+    if !wrong.is_empty() { return GroupMap { rows: [], wrong } }
+    let path = std.sys.Env.var_non_empty("KI_SSO_GROUPS_FILE") ?? ""
+    if !path.is_empty() {
+        let text: Option<str> = try { std.sys.Fs.read(path)?.to_str()? }
+        let .Some(t) = text else { return GroupMap { rows: [], wrong: "KI_SSO_GROUPS_FILE cannot be read" } }
+        let (more, bad) = read_group_file(t)
+        if !bad.is_empty() { return GroupMap { rows: [], wrong: bad } }
+        for r in more { put_group(mut rows, r.clone()) }
+    }
+    for r in rows { if r.group == "*" && (std.sys.Env.var_non_empty("KI_SSO_EMAIL_DOMAINS") ?? "").trim().is_empty() { return GroupMap { rows: [], wrong: "the group * (everybody) needs KI_SSO_EMAIL_DOMAINS: a public provider lets the whole world through" } } }
+    GroupMap { rows, wrong: "" }
+}
+
+/// What these groups give together; nothing when the map names none of them. Projects add up, one group is enough for admin,
+/// and one that says `no-source` takes the code away.
+pub fn GroupMap.rights(m: GroupMap, groups: [str]) -> Option<GroupRights> {
+    let r = GroupRights { projects: [], admin: false, source: true }
+    let hit = false
+    for row in m.rows {
+        if row.group != "*" && !has(groups, row.group) { continue }
+        hit = true
+        for p in row.projects { if !has(r.projects, p) { r.projects.push(p.clone()) } }
+        if row.admin { r.admin = true }
+        if !row.source { r.source = false }
+    }
+    if hit { .Some(r) } else { .None }
+}
+
+test "the group map, as the Python server reads it" {
+    let (rows, wrong) = read_groups("KI-Admins=*:admin; ki-dev = api, web\n# no\ncontractors=api:no-source;")
+    assert wrong.is_empty() && rows.len() == 3
+    let m = GroupMap { rows, wrong: "" }
+    let .Some(a) = m.rights(["ki-admins", "x"]) else { assert false; return }
+    assert a.projects == ["*"] && a.admin && a.source
+    let .Some(b) = m.rights(["ki-dev", "contractors"]) else { assert false; return }
+    assert b.projects == ["api", "web"] && !b.admin && !b.source
+    assert m.rights(["ki"]) is .None
+    assert m.rights([]) is .None
+    for bad in ["api", "=api", "a=b:root"] { assert !read_groups(bad).1.is_empty() }
+}
+
+test "the group map from a file" {
+    let (rows, wrong) = read_group_file("[groups.\"Platform; Team\"]\nprojects = [\"api\", \"web\"]\n[groups.\"*\"]\nprojects = \"*\"\nno_source = true\n")
+    assert wrong.is_empty() && rows.len() == 2
+    let .Some(r) = (GroupMap { rows, wrong: "" }).rights(["platform; team"]) else { assert false; return }
+    assert r.projects.contains("api") && r.projects.contains("*") && !r.source
+    for bad in ["x", "[groups.a]\nprojects = \"api\"", "[groups.a]\nprojects = [1]", "[groups.a]\nadmin = 1"] { assert !read_group_file(bad).1.is_empty() }
+}

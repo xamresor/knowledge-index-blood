@@ -74,7 +74,7 @@ priv fn all_digits(s: str) -> bool {
 }
 priv fn good_port(s: str) -> bool { all_digits(s) && s.len() <= 5 && (pg.decode_i64(s) ?? 0) > 0 && (pg.decode_i64(s) ?? 0) < 65_536 }
 /// What stands before the first `sep` and after it; the second is empty when there is none.
-priv fn parted(s: str, sep: str) -> (str, str, bool) {
+pub fn parted(s: str, sep: str) -> (str, str, bool) {
     match (try s.find(sep)) { .Ok(k) => (s[0..k].clone(), s[k + sep.len()..s.len()].clone(), true), .Err(_) => (s.clone(), "", false) }
 }
 

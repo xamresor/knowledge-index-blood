@@ -1,6 +1,6 @@
 # Knowledge Index in Blood
 
-Alpha, 0.4.0. The [Knowledge Index](https://knowledge-index.sereda.lv/blood) server written in
+Alpha, 0.5.0. The [Knowledge Index](https://knowledge-index.sereda.lv/blood) server written in
 [Blood](https://github.com/anomalyco/blood). It answers the MCP questions of AI agents from the index that lies in Postgres.
 One database and one set of vectors serve every key, and each key sees its own part.
 
@@ -9,15 +9,15 @@ The index is still built by the Python version.
 
 | In Blood (here) | Not in Blood |
 |---|---|
-| the MCP server, keys and rights, word search (BM25, stemmer), joining with vectors, code ranking, graph, maps, paths, review of a diff, history, grep, reading, batches, cleaning of answers, admin pages, journal, single sign-on | building the index (Python, tree-sitter), Postgres with pgvector, the model that makes vectors, the sandbox where `run_code` runs (Node) |
+| the MCP server, keys and rights, word search (BM25, stemmer), joining with vectors, code ranking, graph, maps, paths, review of a diff, history, grep, reading, batches, cleaning of answers, admin pages, journal, single sign-on, sign-in of agents through the browser | building the index (Python, tree-sitter), Postgres with pgvector, the model that makes vectors, the sandbox where `run_code` runs (Node) |
 
 ## Install
 
 Linux on x86-64, Docker Compose and a running Knowledge Index 0.23 or newer. In the folder with `compose.postgres.yml` and `.env`:
 
 ```
-curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.4.0-linux-x64.tar.gz
-tar xzf ki-blood-0.4.0-linux-x64.tar.gz
+curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.0-linux-x64.tar.gz
+tar xzf ki-blood-0.5.0-linux-x64.tar.gz
 sh ki-blood/setup.sh
 ```
 
@@ -112,14 +112,29 @@ from one random number in a cookie of the browser, so the server keeps nothing b
 - Checked: RS256/384/512 and ES256 (the crypto is aws-lc), issuer, audience, `azp`, times with 60 s of slack, nonce, confirmed mail, domain, list.
   Not accepted: `none`, HMAC, RSA below 2048 bits, EdDSA, PSS.
 - A session of a company account carries the rights of its sign-in: nobody asks the provider again. 12 hours at most, an hour idle.
-- It opens the admin pages. MCP clients still need a key; OAuth of the MCP spec is not there.
+- It opens the admin pages (`KI_SSO_ADMINS`, or a group with `admin`), and through the map of groups (`groups.blood`, `KI_SSO_GROUPS`) the projects for an agent.
 - After the way back the server shows a page that goes on by itself and does not redirect: a strict cookie is not sent along a redirect from another site.
 - Blood 0.0.30 has no reader of key sets (JWKS) yet, the next release has one: `key_for` and `signed` can go then.
 - `python3 tests/test_sso.py kib`: 85 checks with a provider that cheats, and a click-through in Chrome. It needs no index and no real account.
 
+## Sign-in of agents (0.5.0)
+
+`oauth.blood` is the protocol, `signins.blood` the store. MCP authorization with OAuth 2.1: the 401 names the metadata of the resource (RFC 9728), then the
+metadata of the server (RFC 8414), registration (RFC 7591), code with PKCE S256, `iss` in the answer (RFC 9207), refresh tokens that work once.
+
+- On when `KI_PUBLIC_URL` is set. Public clients on the person's own computer only: a code goes to `localhost`, `127.0.0.1` or `[::1]`.
+- Nothing is kept for a stranger. The id of a program is its registration, and a sign-in that waits for the provider lies in a cookie of the browser. So there is no list to fill.
+- `signins.json` holds SHA-256 sums, never a token. The front writes it, the desks read it when it changes. One that cannot be read lets no agent in and is not written over.
+- A sign-in keeps who and the groups, and not the rights: those come from the key or the map at every question. It never opens the admin pages.
+- After the company account the person is asked for a yes: the provider may let a browser through without a word, so a foreign page could have begun it.
+- Every refresh token names its sign-in, so a used one is known as long as the sign-in lives. It ends the sign-in, but for 60 s it gives a pair of its own: two sessions may renew at once.
+- Missing: Client ID Metadata Documents, the newer way to register. Registration as it is here is deprecated in the MCP spec of 2026-07-28 and still allowed.
+- `python3 tests/test_oauth.py`: 91 checks with the same provider; with `KI_DB_URL` and `KI_EMBED_URL` of an index it also asks what each one sees.
+  Tried with the official Python client (mcp 2.4.1) and by hand in Chrome. Not tried: a real company.
+
 ## Known gaps
 
-- Against the Python server, row by row: [docs/parity.md](docs/parity.md). Missing: OAuth for MCP clients, rights from the groups of the company account, `KI_VECTOR_KEY`, the paid add-ons.
+- Against the Python server, row by row: [docs/parity.md](docs/parity.md). Missing: people from the company directory (SCIM), `KI_VECTOR_KEY`, the paid add-ons.
 - After a crash the new process reads the graph again, so answers are late for some seconds under load (the slowest of
   315 with six kills in ten seconds: 7 s). Nobody is called when a process crashes: it is only in the log.
 - The sandbox server comes from `../knowledge-index-pg`; `deploy.sh` corrects its limits (dash takes one per `ulimit`).

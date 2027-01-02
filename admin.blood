@@ -3,7 +3,7 @@
 namespace kib
 
 pub const ADMIN: str = "/admin"
-priv const NAME: str = "Knowledge Index"
+pub const NAME: str = "Knowledge Index"
 priv const ROWS: u64 = 100
 
 @derive(std.Json)
@@ -35,6 +35,7 @@ pub fn admin_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/admin/journal", 18, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/journal.csv", 19, http.BodyPlan.Worker {})?
     b.add_with_plan(.Post, "/admin/journal/erase", 23, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, "/admin/signins/end", 24, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/sso", 20, http.BodyPlan.Worker {})?
     b.add_with_plan(.Get, "/admin/sso/callback", 21, http.BodyPlan.Worker {})?
 }
@@ -49,7 +50,7 @@ priv fn show(v: Visit, path: str, title: str, move body: html.Html) -> http.Resp
     office.guarded(http.Response.html(200, office.page(title, NAME, tabs(), path, "/admin/logout", v.who, v.form, move body)))
 }
 
-priv fn pairs_of(raw: [u8]) -> Vec<(str, str)> { match (try std.text.from_utf8(raw.to_vec())) { .Ok(t) => http.Form.parse(t), .Err(_) => [] } }
+pub fn pairs_of(raw: [u8]) -> Vec<(str, str)> { match (try std.text.from_utf8(raw.to_vec())) { .Ok(t) => http.Form.parse(t), .Err(_) => [] } }
 
 /// `facts` is asked only for a page that needs them.
 pub fn admin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: http.Request, floor: std.sync.Shared<std.sync.Mutex<Floor>>, house: str, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>) -> http.Response
@@ -74,7 +75,7 @@ pub fn admin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: h
     let .Some(at) = seat else { return office.goto("/admin/login") }
     let v = Visit { who: at.who.clone(), form: at.form.clone(), folder, sso: at.sso }
     let sent = pairs_of(req.body_bytes())
-    if route == 14 || route == 16 || route == 17 || route == 22 || route == 23 {
+    if route == 14 || route == 16 || route == 17 || route == 22 || route == 23 || route == 24 {
         if !std.crypto.ct_eq(office.field(sent, "form"), v.form) { return office.guarded(http.Response.text(403, "this form did not come from the admin pages: open the page again")) }
     }
     let asked_ = pairs_of(req.query())
@@ -87,6 +88,7 @@ pub fn admin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, route: u32, req: h
         16 => make_key(bureau, v, facts(floor, house), sent, req)
         17 => switch_key(bureau, v, facts(floor, house), sent)
         22 => change_logins(bureau, v, facts(floor, house), sent)
+        24 => end_signin(bureau, v, facts(floor, house), sent)
         18 => journal_page(bureau, v, asked_, "", false)
         23 => erase_person(bureau, v, sent)
         19 => journal_csv(bureau, v, asked_)
@@ -130,13 +132,15 @@ priv fn sign_in(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, req: http.Reque
 
 /// From the sign-in server of the company. These pages are for admins only.
 priv fn came_back(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, req: http.Request, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, crypto.Crypto } {
-    let got = office.sso_back(doors, req.header("Cookie") ?? "", pairs_of(req.query()))
+    let ask = office.sso_asked(req.header("Cookie") ?? "")
+    if !ask.is_empty() { return agent_back(bureau, req, doors, ask) }
+    let got = office.sso_account(doors, req.header("Cookie") ?? "", pairs_of(req.query()))
     let (why, note_) = match got {
-        .Ok(p) => if p.admin {
+        .Ok(p) => if p.admin || (std.sync.Shared.with_mutex(bureau) { mut b => match b.people.groups.rights(p.groups) { .Some(r) => r.admin, .None => false } }) {
             let id = std.sync.Shared.with_mutex(bureau) { mut b => { b.note(act_of(p.name, "login", "", true, "company account")); b.hall.welcome(p) } }
             let secure = (req.header("X-Forwarded-Proto") ?? "") == "https"
             return match id { .Some(x) => office.sso_welcome(doors, NAME, ADMIN, office.cookie_of(x, ADMIN, secure, 12 * 3600)), .None => office.sso_sorry(doors, NAME, ADMIN, 503, "The server has no random numbers just now.") }
-        } else { ("This account does not open the admin pages.", "${p.name}: no admin right") }
+        } else { ("This account does not open the admin pages.", if p.listed { "${p.name}: no admin right" } else { "${p.name}: not on the list" }) }
         .Err(x) => (x.page.clone(), x.note.clone())
     }
     std.sync.Shared.with_mutex(bureau) { mut b => if !b.hall.full() { b.hall.wrong_key(); b.note(act_of("?", "login", "", false, "company account: ${short(clean(note_), 200)}")) } }
@@ -252,8 +256,48 @@ priv fn keys_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: 
     let form = v.form.clone()
     let head = if f.host.on { html"<th>Accounts on the code host</th>" } else { html"" }
     let news = host_news(f.host)
+    let agents = signins_table(bureau, v)
     let field = if f.host.on { html"<label class=\"f\">Accounts on the code host: the projects this person may read there open here, too<input name=\"logins\" maxlength=\"1000\" placeholder=\"github:octocat, git.example.com:ann\" autocomplete=\"off\"></label>" } else { html"" }
-    show(v, "/admin/keys", "People and keys", html"$top$bad$down$news<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th>$head<th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset>$field<fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"nosource\" value=\"1\">no source code: names, files and lines only</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
+    show(v, "/admin/keys", "People and keys", html"$top$bad$down$news<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th>$head<th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div>$agents<h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset>$field<fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"nosource\" value=\"1\">no source code: names, files and lines only</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
+}
+
+/// The programs that were let in through the browser. What each sees is asked of the key or of the group map at every question.
+priv fn signins_table(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit) -> html.Html needs { Log, std.sys.Fs, std.sys.Clock } {
+    let rows: Vec<html.Html> = []
+    let (on, days) = std.sync.Shared.with_mutex(bureau) { mut b => (b.gate.on, b.people.seats.days) }
+    if !on { return html"" }
+    let all = std.sync.Shared.with_mutex(bureau) { mut b => { b.people.seats.refresh(); let now = seconds(); let out: Vec<(Signin, str)> = []; for s in b.people.seats.all { if !b.people.seats.ended(s, now) {
+        let sees = match b.people.behind(Caller { who: s.who.clone(), key: s.key.clone(), groups: s.groups.clone() }) { .Some(g) => sees_text(g.all, g.projects, g.rules.len() > 0), .None => "nothing now" }
+        out.push((s.clone(), sees)) } }; out } }
+    for (s, sees) in all {
+        let name = s.who.clone()
+        let app = s.app.clone()
+        let from = if s.key.is_empty() { "the company account" } else { "a key" }
+        let made = office.short_time(time_text(s.made))
+        let used = office.short_time(time_text(s.used))
+        let id = s.id.clone()
+        let form = v.form.clone()
+        rows.push(html"<tr><td class=\"w\">$name</td><td class=\"w\">$app</td><td><form method=\"post\" action=\"/admin/signins/end\"><input type=\"hidden\" name=\"form\" value=\"$form\"><input type=\"hidden\" name=\"id\" value=\"$id\"><button class=\"stop\" aria-label=\"End the sign-in of $name with $app\">End</button></form></td><td class=\"w\">$sees</td><td class=\"t\">$from</td><td class=\"t\">$made</td><td class=\"t\">$used</td></tr>")
+    }
+    let life = if days > 0 { "One with the company account lasts $days days, one with a key as long as the key." } else { "One with a key lasts as long as the key." }
+    if rows.is_empty() { return html"<h2>Agents signed in through the browser</h2><p class=\"muted\">None yet. An agent that comes without a key opens the sign-in page by itself.</p>" }
+    html"<h2>Agents signed in through the browser</h2><p class=\"muted\">$life After \"End\" the agent has to sign in again. To keep somebody out, switch off the key or take the account out of its group.</p><div class=\"scroll\"><table><thead><tr><th>Name</th><th>Program</th><th></th><th>Sees</th><th>Came with</th><th>Since</th><th>Renewed</th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+priv fn time_text(s: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: s * 1_000_000_000 }) }
+
+priv fn end_signin(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: Facts, sent: [(str, str)]) -> http.Response needs { Log, std.sys.Fs, std.sys.Clock } {
+    let id = office.field(sent, "id")
+    let bad = std.sync.Shared.with_mutex(bureau) { mut b => {
+        b.people.seats.refresh()
+        let hit: Option<Signin> = .None
+        for s in b.people.seats.all { if s.id == id { hit = .Some(s.clone()) } }
+        match hit {
+            .Some(s) => if b.people.seats.end(id) { b.note(act_of(v.who, "signin.end", "${s.who}: ${s.app}", true, "")); "" } else { "The list of sign-ins cannot be saved, so nothing was changed." }
+            .None => "This sign-in has ended already."
+        }
+    } }
+    if bad.is_empty() { office.goto("/admin/keys") } else { keys_page(bureau, v, f, .None, bad) }
 }
 
 /// How the code hosts answered: when, and what went wrong.
@@ -465,8 +509,10 @@ priv fn erase_person(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, 
         r.keys.retain({ k => k.name != name })
         for i in 0..r.keys.len() { if r.keys[i].by == name { r.keys[i].by = office.ERASED } }
         // the key goes first: a question that came in between would write the name again
-        let bad = if b.people.shut { "The list of keys cannot be read, so nothing was changed." } else { keep(mut b, r) }
+        let bad = if b.people.shut { "The list of keys cannot be read, so nothing was changed." } else if !b.people.seats.forget(name) { "The list of sign-ins cannot be saved, so nothing was changed." } else { keep(mut b, r) }
         if bad.is_empty() {
+            b.gate.codes.retain({ c => c.caller.who != name })
+            b.gate.tickets.retain({ t => t.caller.who != name })
             if had > 0 { b.hall.put_out(name) }
             b.meter.forget(name)
             let _ = b.calls.seen.remove(name)

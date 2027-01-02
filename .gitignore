@@ -12,6 +12,8 @@ run-dev.sh
 docs/*
 !docs/parity.md
 tests/*
+!tests/idp.py
+!tests/test_oauth.py
 !tests/test_sso.py
 !tests/test_parity.py
 !tests/test_parity_list.py

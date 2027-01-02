@@ -1,4 +1,4 @@
-# Knowledge Index in Blood, 0.4.0 alpha
+# Knowledge Index in Blood, 0.5.0 alpha
 
 The Knowledge Index server rewritten in [Blood](https://github.com/anomalyco/blood). It runs next to the Knowledge Index
 you already have, reads the same index and changes nothing in it. Your usual server stays on its own port.
@@ -15,8 +15,8 @@ What it does, what it lacks and the measurements: https://knowledge-index.sereda
 In the folder that holds `compose.postgres.yml` and `.env`:
 
 ```
-curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.4.0-linux-x64.tar.gz
-tar xzf ki-blood-0.4.0-linux-x64.tar.gz
+curl -fsSLO https://knowledge-index.sereda.lv/download/ki-blood-0.5.0-linux-x64.tar.gz
+tar xzf ki-blood-0.5.0-linux-x64.tar.gz
 sh ki-blood/setup.sh
 ```
 
@@ -48,7 +48,7 @@ sign-ins, refused keys and every change of a key. The words of a question are no
 keeps the start of its error. Lines older than 90 days are removed (`KI_BLOOD_JOURNAL_DAYS`). You can save it as CSV.
 
 Somebody left, or asks you to delete what you keep about them? Choose the name in the journal and open "Take ... out of the records":
-every line of theirs loses the name and what it was about, and a key made here with that name is deleted.
+every line of theirs loses the name and what it was about, and a key made here with that name and the sign-ins of their agents are deleted.
 
 Each line holds the hash of the line before it, so a line changed or taken out by hand is seen by "Check that nothing was
 changed". Somebody who can write to the volume and recounts every hash after it is not caught: for that, save the CSV elsewhere.
@@ -58,7 +58,7 @@ To open the pages from other machines, put a proxy with https in front of the po
 
 ## Sign-in with the company account
 
-Single sign-on (OpenID Connect) opens the admin pages. It is off until you set it up. Agents still use keys.
+Single sign-on (OpenID Connect) opens the admin pages, and with a map of groups it gives people their projects. It is off until you set it up.
 
 1. At your provider (Google, Microsoft Entra, Okta, Keycloak) make a web client. Its redirect address is
    `<your address>/admin/sso/callback`.
@@ -81,6 +81,42 @@ KI_BLOOD_SSO_ADMINS=anna@firm.com, group:ki admins
 - Microsoft Entra does not say that a mail address is confirmed: set `KI_BLOOD_SSO_TRUST_EMAIL=on` if only your admins can change addresses.
 - Groups come from the claim `groups`; for Keycloak roles set `KI_BLOOD_SSO_GROUPS_CLAIM=realm_access.roles`.
 - The provider is asked at the sign-in only. A person who loses the account stays in until they sign out, for 12 hours at most, or an hour without a click.
+
+## What the groups of the company open
+
+```
+KI_BLOOD_SSO_GROUPS=ki-admins=*:admin; ki-dev=api,web; contractors=api:no-source
+```
+
+Each entry is `group=projects`: names with commas, or `*` for everything. `admin` opens the admin pages, `no-source` takes the code away.
+Somebody in several groups gets all their projects together, and one `no-source` is enough. The group `*` is everybody of your mail domains.
+Names of groups with `;`, `=` or `:` go into a file, `KI_BLOOD_SSO_GROUPS_FILE=/etc/kib/groups.toml`, which lies in `ki-blood/access/`:
+
+```
+[groups."Platform; Team"]
+projects = ["api", "web"]
+```
+
+It is written as in the usual Knowledge Index. A mistake in the map opens nothing, and the log says what is wrong.
+
+## Agents that sign in through the browser
+
+With `KI_BLOOD_PUBLIC_URL` set, an agent needs no key in its settings:
+
+```
+claude mcp add --transport http ki https://ki.firm.com/mcp
+```
+
+Then `/mcp`, `ki`, Authenticate. The browser opens, you sign in with the company account or paste your key, and the agent gets tokens of its own.
+It sees what your groups or your key may see, asked anew at every question: switch off the key or change the map, and the agent is out at once.
+
+- An admin sees every such sign-in under "People and keys" and can end it there.
+- The provider tells the groups at the sign-in only. So a sign-in with the company account lasts 7 days (`KI_BLOOD_OAUTH_REFRESH_DAYS`): somebody
+  who left the company is out after that at the latest. One with a key lasts as long as the key.
+- A token works for 8 hours and the agent renews it by itself. If a used one comes again, somebody has a copy, and the sign-in ends.
+- Only programs on the person's own computer can do this. A service on the internet, such as claude.ai in the browser, cannot.
+- The address must be https (http only on `localhost`) and without a path. The proxy must pass `/mcp`, `/authorize`, `/token`, `/register`, `/.well-known/` and `/admin/sso`.
+- `KI_BLOOD_OAUTH=off` switches it off.
 
 ## Rights from GitHub, GitLab, Bitbucket or Gitea
 
@@ -138,7 +174,7 @@ in its line of the access file, or the box on the admin page.
 
 ## Known gaps
 
-Saving files with `inbox_put` is off here. Also missing: single sign-on for agents, rights from the groups of the company account, and the paid add-ons. With `KI_VECTOR_KEY` set the search goes by words only. The whole comparison with the
+Saving files with `inbox_put` is off here. Also missing: people from the company directory (SCIM) and the paid add-ons. With `KI_VECTOR_KEY` set the search goes by words only. The whole comparison with the
 Python server: https://github.com/xamresor/knowledge-index-blood/blob/main/docs/parity.md
 
 It may crash. It starts again by itself and writes why: `docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml logs blood`.

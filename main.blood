@@ -145,7 +145,7 @@ priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<st
     }
 }
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 priv const SOURCE: str = "https://github.com/xamresor/knowledge-index-blood"
 /// The tools that report each place they read; the others name theirs in the text.
 priv const REPORTING: [str; 9] = ["search", "grep", "code_grep", "code_read", "docs_get", "file_info", "version", "inbox_list", "inbox_put"]
@@ -417,6 +417,7 @@ priv layer Door: http.Exchange {
         b.add_with_plan(.Get, "/healthz", 4, http.BodyPlan.Discard)?
         b.add_with_plan(.Post, "/call", 5, http.BodyPlan.Worker {})?
         admin_routes(mut b)?
+        oauth_routes(mut b)?
     }
 
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -456,13 +457,16 @@ priv layer Front(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.syn
     needs { Log, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, crypto.Crypto }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id >= 30 { return http.Outcome.Reply(oauth(bureau, meta.route_id, req, doors)) }
         if meta.route_id >= 10 { return http.Outcome.Reply(admin(bureau, meta.route_id, req, floor, house, doors)) }
         let token = req.header("Authorization") ?? ""
         let .Some(g) = std.sync.Shared.with_mutex(bureau) { mut b => b.people.find(token) } else {
             // a journal filled by a stranger would be of no use: at most 20 such lines a minute
-            if !token.is_empty() { std.sync.Shared.with_mutex(bureau) { mut b => if !b.hall.full() { b.hall.wrong_key(); b.note(act_of("?", "refused", "", false, "unknown key")) } } }
-            Log.line(.Warn, if token.is_empty() { "refused: no token" } else { "refused: an unknown token" })
-            return http.Outcome.Reply(http.Response.text(401, "a valid token is needed").with_header("WWW-Authenticate", "Bearer"))
+            // an access token that ran out is no stranger: its program asks for a new one now
+            let worn = token.starts_with("Bearer $ACCESS_MARK")
+            if !token.is_empty() && !worn { std.sync.Shared.with_mutex(bureau) { mut b => if !b.hall.full() { b.hall.wrong_key(); b.note(act_of("?", "refused", "", false, "unknown key")) } } }
+            Log.line(if worn { .Info } else { .Warn }, if token.is_empty() { "refused: no token" } else if worn { "an access token that ended, or an unknown one" } else { "refused: an unknown token" })
+            return http.Outcome.Reply(http.Response.text(401, "a valid token is needed").with_header("WWW-Authenticate", std.sync.Shared.with_mutex(bureau) { mut b => b.gate.hail(!token.is_empty()) }))
         }
         let wait = std.sync.Shared.with_mutex(bureau) { mut b => b.calls.wait(g.name, std.sys.Clock.wall().ns / 1_000_000_000) }
         if wait > 0 {
@@ -524,7 +528,7 @@ priv layer DeskDoor: http.Exchange {
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(http.Response.status(meta.match_status)) }
 }
 
-priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+pub fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// The caller's rights with what the code hosts give (host_access.blood). The answer of the hosts is read under the lock:
 /// a question that comes meanwhile waits for it and is not judged by an old one.
@@ -619,7 +623,7 @@ priv fn number(name: str, usual: i64, low: i64, high: i64) -> u64 needs { std.sy
 }
 
 /// `on`, `1`, `true`, `yes`, and the other way round; anything else leaves the usual.
-priv fn switch(name: str, usual: bool) -> bool needs { std.sys.Env } {
+pub fn switch(name: str, usual: bool) -> bool needs { std.sys.Env } {
     match std.text.lower(std.sys.Env.var_non_empty(name) ?? "") { "on" | "1" | "true" | "yes" => true, "off" | "0" | "false" | "no" => false, _ => usual }
 }
 
@@ -629,6 +633,12 @@ priv fn host_rules() -> HostRules needs { std.sys.Env } {
     let mails: Vec<str> = []
     for k in std.text.split_whitespace(said.replace(",", " ")) { if has(HOST_KINDS, k) { mails.push(k.clone()) } }
     HostRules { on: switch("KI_HOST_ACCESS", false), strict: std.text.lower(std.sys.Env.var_non_empty("KI_HOST_ACCESS_MODE") ?? "union") != "union", stale: number("KI_HOST_ACCESS_STALE_HOURS", 24, 1, 8760).to_f64() * 3600.0, mails, synced: std.sys.Env.var_non_empty("KI_SYNCED") ?? "" }
+}
+
+/// The browser sign-in, as the front and the desks both see it.
+priv fn signins_of(folder: str) -> Signins needs { std.sys.Env } {
+    Signins { on: Gate.read(folder).on, folder: folder.clone(), ttl: number("KI_OAUTH_TOKEN_TTL", 28_800, 60, 2_592_000).to_i64(), days: number("KI_OAUTH_REFRESH_DAYS", 7, 0, 3650).to_i64(),
+        forgive: std.text.lower(std.sys.Env.var_non_empty("KI_OAUTH_REUSE") ?? "") == "log", ..Signins.none() }
 }
 
 /// KI_TOOLS_OFF: names with commas or spaces.
@@ -655,9 +665,15 @@ priv fn front() -> str
     let state_folder = std.sys.Env.var_non_empty("KI_STATE") ?? ""
     let keep = number("KI_JOURNAL_DAYS", 90, 0, 3650).to_i64()
     let book = if state_folder.is_empty() { office.Book.none() } else { office.Book.open(state_folder, keep)? }
-    let bureau = std.sync.Shared.new_mutex(Bureau { people: People.new(move people, state_folder), hall: office.Hall.new(), book: move book, from: office.now_text(), meter: Meter.open(number("KI_CODE_LINES_PER_DAY", 0, 0, 10_000_000).to_i64(), number("KI_CODE_FILES_ALERT", 200, 0, 1_000_000).to_i64(), state_folder), calls: Calls { limit: number("KI_CALL_LIMIT", 600, 0, 1_000_000).to_i64() } })
+    let gate = Gate.read(state_folder)
+    if !gate.wrong.is_empty() { Log.line(.Error, "sign-in of agents through the browser is off: ${gate.wrong}") }
+    let groups = GroupMap.read()
+    if !groups.wrong.is_empty() { Log.line(.Error, "no company account opens a project: ${groups.wrong}") }
+    let mapped: bool = !groups.rows.is_empty()
+    let agents = if gate.on { "sign-in of agents through the browser" } else { "agents with a key only" }
+    let bureau = std.sync.Shared.new_mutex(Bureau { gate: move gate, people: People.new(move people, state_folder, signins_of(state_folder), groups), hall: office.Hall.new(), book: move book, from: office.now_text(), meter: Meter.open(number("KI_CODE_LINES_PER_DAY", 0, 0, 10_000_000).to_i64(), number("KI_CODE_FILES_ALERT", 200, 0, 1_000_000).to_i64(), state_folder), calls: Calls { limit: number("KI_CALL_LIMIT", 600, 0, 1_000_000).to_i64() } })
     defer { std.sync.Shared.release_mutex(move bureau) }
-    let open_ = office.Doors.read("KI", "$ADMIN/sso")
+    let open_ = office.Doors.read("KI", "$ADMIN/sso", mapped)
     let ways = open_.about()
     if !open_.wrong.is_empty() { Log.line(.Error, "sign-in to the admin pages: ${open_.wrong}") }
     let doors = std.sync.Shared.new_mutex(move open_)
@@ -684,7 +700,7 @@ priv fn front() -> str
     defer pool.release()
     let (bound, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: port.to_u16(), config: limits })?
     defer handle.release()
-    Log.line(.Info, "version $VERSION, port $port, $many tokens in the access file, ${if state_folder.is_empty() { "no journal and no admin pages (KI_STATE)" } else { "a journal and admin pages ($ways)" }}, $desks desks and a reserve, $workers at once, full errors $debug")
+    Log.line(.Info, "version $VERSION, port $port, $many tokens in the access file, ${if state_folder.is_empty() { "no journal and no admin pages (KI_STATE)" } else { "a journal and admin pages ($ways), $agents" }}, $desks desks and a reserve, $workers at once, full errors $debug")
     scope {
         let keepers = fork { keep_desks(floor, 0, desks + 1) }
         // no connection is kept: a desk that was started again must not be met through an old one
@@ -729,7 +745,7 @@ priv fn desk() -> str
         each: number("KI_DOCS_GREP_LINES", 5, 1, 100).to_i64(), wide: number("KI_DOCS_GREP_LINE_CHARS", 300, 60, 2000), fold: switch("KI_DOCS_GREP_FOLD", true), aliases: aliases_at(std.sys.Env.var_non_empty("KI_ALIASES") ?? ""),
         no_source: switch("KI_NO_SOURCE", false), a_day: number("KI_CODE_LINES_PER_DAY", 0, 0, 10_000_000).to_i64(), receipt: std.sys.Env.var_non_empty("KI_RECEIPT_KEY") ?? "",
     }
-    let people = std.sync.Shared.new_mutex(People.new(read_access(need("KI_ACCESS")?)?, std.sys.Env.var_non_empty("KI_STATE") ?? ""))
+    let people = std.sync.Shared.new_mutex(People.new(read_access(need("KI_ACCESS")?)?, std.sys.Env.var_non_empty("KI_STATE") ?? "", signins_of(std.sys.Env.var_non_empty("KI_STATE") ?? ""), GroupMap.read()))
     defer { std.sync.Shared.release_mutex(move people) }
     let hosts = std.sync.Shared.new_mutex(HostView.new(host_rules()))
     defer { std.sync.Shared.release_mutex(move hosts) }

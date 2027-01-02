@@ -137,9 +137,10 @@ pub fn who(list: [Grantee], header: str) -> Option<u64> {
 
 /// Everybody who may come in: the owner's file, read at the start, and the keys made on the admin page, read again when
 /// their file changes, so a key that is switched off there stops at once, in every process.
-pub struct People { fixed: Vec<Grantee>, folder: str, stamp: str, ring: office.Ring, shut: bool }
+/// `seats`: the agents that signed in through the browser.
+pub struct People { fixed: Vec<Grantee>, folder: str, stamp: str, ring: office.Ring, shut: bool, seats: Signins, groups: GroupMap }
 
-pub fn People.new(move fixed: Vec<Grantee>, folder: str) -> People { People { fixed, folder: folder.clone(), stamp: "", ring: office.Ring {}, shut: false } }
+pub fn People.new(move fixed: Vec<Grantee>, folder: str, move seats: Signins, groups: GroupMap) -> People { People { fixed, folder: folder.clone(), stamp: "", ring: office.Ring {}, shut: false, seats, groups: groups.clone() } }
 
 /// A list that cannot be read lets nobody in: it is not known who was switched off.
 pub fn People.refresh(mut p: People) needs { std.sys.Fs, Log } {
@@ -174,10 +175,31 @@ pub fn People.all(mut p: People) -> Vec<Grantee> needs { std.sys.Fs, Log } {
 pub fn People.find(mut p: People, header: str) -> Option<Grantee> needs { std.sys.Fs, std.sys.Clock, Log } {
     p.refresh()
     if p.shut || !header.starts_with("Bearer ") { return .None }
+    let token = header[7..header.len()].trim().clone()
+    if token.starts_with(ACCESS_MARK) {
+        p.seats.refresh()
+        let .Some(s) = p.seats.find(token, std.sys.Clock.wall().ns / 1_000_000_000) else { return .None }
+        return p.behind(Caller { who: s.who.clone(), key: s.key.clone(), groups: s.groups.clone() })
+    }
     if who(p.fixed, header) is .Some(i) { return if has(p.ring.blocked, p.fixed[i].name) { .None } else { .Some(p.fixed[i].clone()) } }
     let .Some(i) = office.find_key(p.ring.keys, header[7..header.len()].trim()) else { return .None }
     if !p.ring.keys[i].works(office.now_text()[0..10]) { return .None }
     .Some(grantee_of(p.ring.keys[i]))
+}
+
+/// What somebody who signed in through the browser may do now: what the key behind it may, or what the group map gives.
+/// Never the admin pages and, for a company account, never the inbox.
+pub fn People.behind(mut p: People, c: Caller) -> Option<Grantee> needs { std.sys.Fs, std.sys.Clock, Log } {
+    p.refresh()
+    if p.shut || has(p.ring.blocked, c.who) { return .None }
+    if c.key.is_empty() {
+        let .Some(r) = p.groups.rights(c.groups) else { return .None }
+        return .Some(Grantee { name: c.who.clone(), sha256: "", all: r.projects.contains("*"), projects: r.projects, rules: [], source: r.source, logins: [c.who.clone()] })
+    }
+    let got: Option<Grantee> = .None
+    for g in p.fixed { if g.name == c.who && std.crypto.ct_eq(g.sha256, c.key) { got = .Some(g.clone()) } }
+    for k in p.ring.keys { if k.name == c.who && std.crypto.ct_eq(k.sha256, c.key) && k.works(office.now_text()[0..10]) { got = .Some(grantee_of(k)) } }
+    match got { .Some(g) => { g.admin = false; .Some(g) }, .None => .None }
 }
 
 /// Does somebody with this name still open the admin pages? Asked for every page, so a session ends with its key.

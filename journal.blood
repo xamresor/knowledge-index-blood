@@ -13,7 +13,7 @@ pub fn about_of(given: std.Map<str, std.json.Value>, words: bool) -> str {
 }
 
 /// Everything the front keeps under one lock: who may come in, who sits on the admin pages, the journal.
-pub struct Bureau { people: People, hall: office.Hall, book: office.Book, from: str, meter: Meter, calls: Calls }
+pub struct Bureau { people: People, hall: office.Hall, book: office.Book, from: str, meter: Meter, calls: Calls, gate: Gate }
 
 pub fn Bureau.note(mut b: Bureau, e: office.Entry) needs { std.sys.Fs, std.sys.Clock, Log } {
     let was = b.book.broken.clone()

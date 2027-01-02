@@ -1,0 +1,181 @@
+/// The sign-ins of agents through the browser (oauth.blood makes them). `signins.json` of KI_STATE holds who, with which
+/// program, since when, and the SHA-256 of the tokens: nobody can sign in with the file. The front writes it, every desk reads
+/// it again when it changes. What a sign-in may see is asked anew with every question: of the key or the group map of now.
+namespace kib
+
+pub const ACCESS_MARK: str = "kbo_"
+pub const REFRESH_MARK: str = "kbr_"
+/// Two sessions of one program may renew at the same moment: for so long a used token gives a pair of its own.
+priv const OVERLAP: i64 = 60
+priv const PAIRS: i64 = 3
+priv const DAY: i64 = 86_400
+
+/// An access token with the refresh token that came with it. `refresh` is empty when it was used.
+@derive(std.Json)
+pub struct TokenPair { access: str, until: i64, refresh: str }
+@derive(std.Json)
+pub struct Spent { refresh: str, at: i64, pairs: i64 = 0 }
+
+@derive(std.Json)
+pub struct Signin {
+    /// The sum of a number that stands in every refresh token of this sign-in, so a used one is known for ever.
+    id: str
+    who: str
+    /// The sum of the key somebody came with; empty = the company account.
+    key: str = ""
+    groups: Vec<str> = []
+    client: str
+    app: str
+    pairs: Vec<TokenPair> = []
+    spent: Vec<Spent> = []
+    made: i64
+    used: i64
+}
+@derive(std.Json)
+priv struct SigninFile { all: Vec<Signin> = [] }
+
+/// Who came in, before there is a sign-in.
+pub struct Caller { who: str, key: str, groups: Vec<str> }
+pub struct NewTokens { access: str, refresh: str }
+pub enum Renewal { Done(NewTokens), No, Twice(str), Busy }
+
+/// `days`: how long a sign-in with the company account lasts, 0 = no end. One with a key ends with the key.
+pub struct Signins { on: bool, folder: str, ttl: i64, days: i64, forgive: bool, all: Vec<Signin>, stamp: str, shut: bool }
+
+pub fn Signins.none() -> Signins { Signins { on: false, folder: "", ttl: 0, days: 0, forgive: false, all: [], stamp: "", shut: false } }
+
+priv fn signins_path(folder: str) -> str { "$folder/signins.json" }
+priv fn signins_stamp(folder: str) -> str needs { std.sys.Fs } { match (try std.sys.Fs.stat(signins_path(folder))) { .Ok(s) => "${s.modified.ns}:${s.len}", .Err(e) => "${e.kind}" } }
+
+/// A list that cannot be read lets nobody in and is not written over.
+pub fn Signins.refresh(mut s: Signins) needs { std.sys.Fs, Log } {
+    if !s.on { return }
+    let now = signins_stamp(s.folder)
+    if now == s.stamp { return }
+    s.stamp = now
+    if (try std.sys.Fs.stat(signins_path(s.folder))) is .Err(e) { if e.kind is .NotFound { s.all = []; s.shut = false; return } }
+    let got: Option<SigninFile> = try { std.json.decode<SigninFile>(std.sys.Fs.read(signins_path(s.folder))?.to_str()?)? }
+    match got {
+        .Some(f) => { s.all = f.all; s.shut = false }
+        .None => {
+            s.stamp = ""
+            if !s.shut { Log.line(.Error, "signins.json cannot be read, no agent signed in through the browser is let in until it can") }
+            s.shut = true
+        }
+    }
+}
+
+priv fn Signins.keep(mut s: Signins, all: Vec<Signin>) -> bool needs { std.sys.Fs, Log } {
+    if s.shut { return false }
+    if (try std.sys.Fs.write_atomic(signins_path(s.folder), std.json.encode(SigninFile { all: all.clone() }))) is .Err(e) { Log.line(.Error, "signins.json cannot be written: ${e.kind}"); return false }
+    s.all = all.clone()
+    s.stamp = signins_stamp(s.folder)
+    true
+}
+
+pub fn Signins.ended(s: Signins, x: Signin, now: i64) -> bool { x.key.is_empty() && s.days > 0 && now >= x.made + s.days * DAY }
+
+/// The sign-in an access token belongs to. Every one is compared, in constant time.
+pub fn Signins.find(s: Signins, token: str, now: i64) -> Option<Signin> {
+    if !s.on || s.shut { return .None }
+    let given = office.sha(token)
+    let hit: Option<Signin> = .None
+    for x in s.all { for p in x.pairs { if std.crypto.ct_eq(p.access, given) && now < p.until && !s.ended(x, now) { hit = .Some(x.clone()) } } }
+    hit
+}
+
+/// `REFRESH_MARK`, 32 signs of the sign-in, 64 of this token.
+priv fn family_of(refresh: str) -> str { if refresh.len() == 100 && refresh.starts_with(REFRESH_MARK) && std.text.is_ascii(refresh) { refresh[4..36].clone() } else { "" } }
+
+priv fn Signins.pair(s: Signins, mut x: Signin, family: str, now: i64) -> Option<NewTokens> needs { std.sys.Random } {
+    let .Some(a) = office.new_secret() else { return .None }
+    let .Some(r) = office.new_secret() else { return .None }
+    let t = NewTokens { access: "$ACCESS_MARK$a", refresh: "$REFRESH_MARK$family$r" }
+    x.pairs.retain({ p => !p.refresh.is_empty() || now < p.until })
+    while x.pairs.len() >= 50 { let _ = try x.pairs.remove(0) }
+    x.pairs.push(TokenPair { access: office.sha(t.access), until: now + s.ttl, refresh: office.sha(t.refresh) })
+    x.used = now
+    .Some(t)
+}
+
+/// A new sign-in and its id. Nothing = it could not be kept.
+pub fn Signins.begin(mut s: Signins, c: Caller, client: str, app: str, now: i64) -> Option<(NewTokens, str)> needs { std.sys.Fs, std.sys.Random, Log } {
+    s.refresh()
+    let .Some(n) = office.new_secret() else { return .None }
+    let family = n[0..32].clone()
+    let x = Signin { id: office.sha(family), who: c.who.clone(), key: c.key.clone(), groups: c.groups.clone(), client: office.sha(client), app: app.clone(), made: now, used: now }
+    let .Some(t) = s.pair(mut x, family, now) else { return .None }
+    let id = x.id.clone()
+    let all: Vec<Signin> = []
+    for o in s.all { if !s.ended(o, now) { all.push(o.clone()) } }
+    // 20 of one person and 2000 in all: the one not used for longest goes
+    while many_of(all, c.who) >= 20 { drop_oldest(mut all, c.who) }
+    while all.len() >= 2000 { drop_oldest(mut all, "") }
+    all.push(x)
+    if s.keep(all) { .Some((t, id)) } else { .None }
+}
+
+priv fn many_of(all: [Signin], who_: str) -> u64 { let n: u64 = 0; for x in all { if x.who == who_ { n += 1 } }; n }
+
+priv fn drop_oldest(mut all: Vec<Signin>, who_: str) {
+    let at: Option<u64> = .None
+    for i in 0..all.len() { if who_.is_empty() || all[i].who == who_ { if at is .Some(k) { if all[i].used < all[k].used { at = .Some(i) } } else { at = .Some(i) } } }
+    if at is .Some(k) { let _ = try all.remove(k) }
+}
+
+/// The sign-in a refresh token says it is of. Whether the token is good is another question.
+pub fn Signins.family(s: Signins, refresh: str) -> Option<Signin> {
+    let f = family_of(refresh)
+    if f.is_empty() || !s.on || s.shut { return .None }
+    let id = office.sha(f)
+    for x in s.all { if std.crypto.ct_eq(x.id, id) { return .Some(x.clone()) } }
+    .None
+}
+
+/// A refresh token works once. One that comes again later is a copy in other hands, so the whole sign-in ends.
+pub fn Signins.renew(mut s: Signins, refresh: str, client: str, now: i64) -> Renewal needs { std.sys.Fs, std.sys.Random, Log } {
+    let .Some(x) = s.family(refresh) else { return .No }
+    if s.ended(x, now) || !std.crypto.ct_eq(x.client, office.sha(client)) { return .No }
+    let given = office.sha(refresh)
+    x.spent.retain({ o => now - o.at <= OVERLAP })
+    let good = false
+    for i in 0..x.pairs.len() {
+        if good || x.pairs[i].refresh.is_empty() || !std.crypto.ct_eq(x.pairs[i].refresh, given) { continue }
+        good = true
+        x.pairs[i].refresh = ""
+        x.pairs[i].until = std.num.min(x.pairs[i].until, now + OVERLAP)
+        x.spent.push(Spent { refresh: given.clone(), at: now })
+    }
+    if !good {
+        for i in 0..x.spent.len() {
+            if x.spent[i].refresh != given { continue }
+            if x.spent[i].pairs >= PAIRS { return .No }
+            x.spent[i].pairs += 1
+            good = true
+        }
+    }
+    if !good {
+        if !s.forgive && !s.end(x.id) { return .Busy }
+        return .Twice(x.who)
+    }
+    let .Some(t) = s.pair(mut x, family_of(refresh), now) else { return .Busy }
+    let all = s.all.clone()
+    for i in 0..all.len() { if all[i].id == x.id { all[i] = x.clone() } }
+    if s.keep(all) { .Done(t) } else { .Busy }
+}
+
+pub fn Signins.end(mut s: Signins, id: str) -> bool needs { std.sys.Fs, Log } { let all = s.all.clone(); all.retain({ x => x.id != id }); s.keep(all) }
+pub fn Signins.forget(mut s: Signins, who_: str) -> bool needs { std.sys.Fs, Log } {
+    if !s.on { return true }
+    s.refresh()
+    let all = s.all.clone()
+    all.retain({ x => x.who != who_ })
+    if all.len() == s.all.len() && !s.shut { return true }
+    s.keep(all)
+}
+
+test "a refresh token names its sign-in" {
+    let t = "$REFRESH_MARK${"a".repeat(32)}${"b".repeat(64)}"
+    assert family_of(t) == "a".repeat(32)
+    for bad in ["", "kbr_", "$t.", "kbo_${"a".repeat(96)}"] { assert family_of(bad).is_empty() }
+}
