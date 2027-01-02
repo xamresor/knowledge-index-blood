@@ -6,7 +6,14 @@ namespace kib
 
 /// The answer of a desk, as it travels to the front.
 @derive(std.Json)
-pub struct Answer { bad: bool, text: str, trail: Vec<Step> = [], about: str = "" }
+pub struct Answer {
+    bad: bool, text: str, trail: Vec<Step> = [], about: str = ""
+    /// `_meta` of the result as JSON, empty = none.
+    meta: str = ""
+    /// Lines of code in it and the files they are from, for the limits.
+    lines: i64 = 0
+    files: Vec<str> = []
+}
 
 /// A call made inside another one (`batch`, `run_code`), for the journal.
 @derive(std.Json)
@@ -103,10 +110,10 @@ pub fn keep_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, at: u64, n: u64
     }
 }
 
-priv fn hand(port: u64, token: str, tool: str, raw: str, no: u64) -> Result<Answer, Lost> needs { http.Client } {
+priv fn hand(port: u64, token: str, tool: str, raw: str, no: u64, left: i64) -> Result<Answer, Lost> needs { http.Client } {
     let wait = http.ClientTimeout { connect_ms: 2_000, headers_ms: 170_000, total_ms: 180_000, idle_ms: 170_000 }
     let got = try {
-        let req = http.ClientRequest.post("http://127.0.0.1:$port/call").with_text_body(raw).with_header("Authorization", token)?.with_header("X-Tool", tool)?.with_header("X-Ask", "$no")?
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/call").with_text_body(raw).with_header("Authorization", token)?.with_header("X-Tool", tool)?.with_header("X-Ask", "$no")?.with_header("X-Left", "$left")?
         http.Client.execute(req.with_timeout(wait).with_max_response_bytes(64_000_000))?
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Ok(Answer { bad: true, text: "the call cannot be read" })
@@ -116,8 +123,8 @@ priv fn hand(port: u64, token: str, tool: str, raw: str, no: u64) -> Result<Answ
     match (try got.json<Answer>()) { .Ok(t) => .Ok(t), .Err(_) => .Err(Lost.Broke("status ${got.status}")) }
 }
 
-/// Asks the free desks, then, when the question was lost in a crash, the reserve.
-pub fn ask_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.sync.Shared<std.sync.Mutex<u64>>, who_: str, token: str, tool: str, raw: str, no: u64, full: bool) -> Answer
+/// `left`: lines of code the asker has for today, -1 = nobody counts. Asks the free desks, then, when the question was lost in a crash, the reserve.
+pub fn ask_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.sync.Shared<std.sync.Mutex<u64>>, who_: str, token: str, tool: str, raw: str, no: u64, full: bool, left: i64) -> Answer
     needs { http.Client, std.sys.Clock, Log }
 {
     let first = std.sync.Shared.with_mutex(floor) { mut f => f.first }
@@ -131,7 +138,7 @@ pub fn ask_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.syn
             if std.sys.Clock.now() > until { Log.line(.Error, "#$no $who_ $tool: no desk listens"); return Answer { bad: true, text: sorry("start", "no desk listens", full) } }
             std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }); tried = []; continue
         }
-        let r = hand(first + i, token, tool, raw, no)
+        let r = hand(first + i, token, tool, raw, no, left)
         std.sync.Shared.with_mutex(floor) { mut f => f.busy[i] -= 1 }
         match r {
             .Ok(t) => return t
@@ -147,7 +154,7 @@ pub fn ask_desks(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.syn
         let limit = std.sys.Clock.now() + 5_000_000_000
         let out = Answer { bad: true, text: "" }
         loop {
-            match hand(port, token, tool, raw, no) {
+            match hand(port, token, tool, raw, no, left) {
                 .Ok(t) => { Log.line(.Warn, "#$no $who_ $tool answered by the reserve, the asker saw nothing of it"); out = t; break }
                 .Err(.Away) => {
                     if std.sys.Clock.now() > limit { Log.line(.Error, "#$no $who_ $tool: the reserve does not listen"); out.text = sorry("start", broke, full); break }

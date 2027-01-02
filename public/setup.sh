@@ -31,7 +31,7 @@ ALTER ROLE ki_reader SET search_path = ki, public;
 ALTER ROLE ki_reader SET statement_timeout = '20s';
 GRANT CONNECT ON DATABASE "$NAME" TO ki_reader;
 GRANT USAGE ON SCHEMA ki TO ki_reader;
-GRANT SELECT ON ki.doc_documents, ki.doc_content, ki.doc_chunks, ki.doc_postings, ki.doc_lengths, ki.nodes, ki.edges, ki.code_files, ki.index_rows, ki.meta TO ki_reader;
+GRANT SELECT ON ki.doc_documents, ki.doc_content, ki.doc_chunks, ki.doc_postings, ki.doc_lengths, ki.nodes, ki.edges, ki.code_files, ki.index_rows, ki.meta, ki.builds, ki.doc_words TO ki_reader;
 ALTER DEFAULT PRIVILEGES FOR ROLE "$USER_" IN SCHEMA ki GRANT SELECT ON TABLES TO ki_reader;
 SQL
 grep -v '^KI_BLOOD_DB_PASSWORD=' .env > .env.new; echo "KI_BLOOD_DB_PASSWORD=$PASS" >> .env.new; cat .env.new > .env; rm .env.new

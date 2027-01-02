@@ -9,19 +9,18 @@ priv struct Start { code: str, deadline_ms: i64, max_output: i64, max_calls: i64
 @derive(std.Json)
 pub struct Said { call: str = "", args: Option<std.json.Value> = .None, done: bool = false, output: str = "", value: Option<std.json.Value> = .None, error: Option<str> = .None, calls: i64 = 0 }
 
-pub const PROGRAM_SECONDS: u64 = 20
-pub const PROGRAM_CALLS: i64 = 30
-pub const PROGRAM_OUT: u64 = 60_000
+/// What one program may use: time, calls of tools, characters of its answer.
+pub struct Allowance { seconds: u64, calls: i64, out: u64 }
 priv const LINE_MAX: u64 = 4_000_000
 
 pub linear struct Sandbox { fd: std.os.Fd, got: std.bytes.Bytes }
 
 priv fn lost(what: str) -> Refused { Refused { why: "the sandbox $what" } }
 
-pub fn sandbox_open(socket: str, code: str) -> Sandbox needs { std.sys.Net, std.sys.Unix } fails { Refused } {
+pub fn sandbox_open(socket: str, code: str, most: Allowance) -> Sandbox needs { std.sys.Net, std.sys.Unix } fails { Refused } {
     let .Ok(fd) = try std.sys.Unix.connect(socket) else { fail lost("does not answer") }
     let b = Sandbox { fd: move fd, got: std.bytes.Bytes.new() }
-    let first = std.json.encode(Start { code: code.clone(), deadline_ms: PROGRAM_SECONDS.to_i64() * 1000, max_output: PROGRAM_OUT.to_i64(), max_calls: PROGRAM_CALLS, memory_mb: 64 })
+    let first = std.json.encode(Start { code: code.clone(), deadline_ms: most.seconds.to_i64() * 1000, max_output: most.out.to_i64(), max_calls: most.calls, memory_mb: 64 })
     match (try b.say(first)) {
         .Ok(_) => b
         .Err(e) => { b.close(); fail e }
@@ -75,18 +74,18 @@ pub fn answer_line(r: Result<str, str>) -> str {
     match r { .Ok(t) => std.json.encode(Told { result: t.clone() }), .Err(e) => std.json.encode(Wrong { error: e.clone() }) }
 }
 
-priv fn cut_to(t: str, what: str) -> str {
+priv fn cut_to(t: str, what: str, most: u64) -> str {
     let n: u64 = 0
-    for (i, _) in t.char_indices() { if n == PROGRAM_OUT { return "${t[0..i]}\n… (the $what is cut at $PROGRAM_OUT characters: return less)" }; n += 1 }
+    for (i, _) in t.char_indices() { if n == most { return "${t[0..i]}\n… (the $what is cut at $most characters: return less)" }; n += 1 }
     t.clone()
 }
 
 /// What the caller reads of a finished program.
-pub fn told_end(s: Said) -> str {
+pub fn told_end(s: Said, most: u64) -> str {
     let parts: Vec<str> = []
-    if !s.output.trim().is_empty() { parts.push(cut_to(s.output.trim_end(), "output")) }
+    if !s.output.trim().is_empty() { parts.push(cut_to(s.output.trim_end(), "output", most)) }
     if s.error is .Some(e) { parts.push("(error: ${short(e, 2000)})") }
-    if s.value is .Some(v) { if !v.is_null() { parts.push(cut_to(v.as_str() ?? v.encode(), "returned value")) } }
+    if s.value is .Some(v) { if !v.is_null() { parts.push(cut_to(v.as_str() ?? v.encode(), "returned value", most)) } }
     parts.push("[run_code: ${s.calls} ki() call(s)]")
     std.text.join(parts, "\n\n")
 }

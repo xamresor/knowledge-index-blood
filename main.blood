@@ -3,7 +3,15 @@
 namespace kib
 
 /// Where things are. Empty = this server does not have it, and the tools that need it say so.
-priv struct Conf { db: str, embed: str, model: str, sources: str, history: str, inbox: str, sandbox: str, debug: bool, words: bool, break_on: str }
+priv struct Conf {
+    db: str, embed: str, model: str, sources: str, history: str, inbox: str, sandbox: str, debug: bool, words: bool, break_on: str
+    page: u64, off: Vec<str>, batch: u64, program: Allowance, reading: Reading
+    /// Answers about documents are short, and a weak one is refused, unless the call says otherwise.
+    brief: bool, refuse: bool, strict: bool
+    /// Lines of a document `grep` shows, the characters of one, and whether accents are let pass.
+    each: i64, wide: u64, fold: bool
+    aliases: Vec<Alias>, no_source: bool, a_day: i64, receipt: str
+}
 
 priv fn bounded(x: i64, low: i64, high: i64) -> u64 { std.num.max(low, std.num.min(x, high)).to_u64() }
 
@@ -36,22 +44,56 @@ priv fn changes_of(a: Args) -> Vec<Change> fails { Refused } {
     all
 }
 
-priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, name: str, a: Args) -> str
+priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, name: str, a: Args, mut led: Ledger) -> str
     needs { Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, tls.Tls, http.Client } fails { pg.Error, Refused }
 {
+    if has(conf.off, name) { fail Refused { why: switched_off(name) } }
+    if !has(REPORTING, name) { led.plain = true }
     let only = if name == "problems" { [] } else { projects(a) }
     for p in only { if !g.project(p) { return "(no project '$p' among those you may see)" } }
     match name {
-        "search" => search(mut c, conf, brain, g, only, a)?
+        "search" => search(mut c, conf, brain, g, only, a, mut led)?
         "grep" | "code_grep" => {
+            if a.pattern.is_empty() || a.pattern.char_count() > 500 { fail Refused { why: "$name: 'pattern' must be 1-500 characters" } }
             let part = if name == "code_grep" { "code" } else { a.where_.clone() }
-            grep(mut c, g, only, GrepAsk { pattern: a.pattern.clone(), path_rx: glob_to_regex(a.glob), folder_rx: folder_to_regex(a.path), fold: a.ignore_case, most: bounded(if a.limit == 0 { 50 } else { a.limit }, 1, 500), mode: a.mode.clone() }, part != "docs", part != "code")?
+            let ask_ = GrepAsk {
+                pattern: a.pattern.clone(), path_rx: glob_to_regex(a.glob), folder_rx: folder_to_regex(a.path), fold: a.ignore_case, mode: if a.mode.is_empty() { "content" } else { a.mode.clone() },
+                most: bounded(if a.limit == 0 { 50 } else { a.limit }, 1, 500), each: bounded(if a.limit == 0 { if a.docs is .Some(_) { 1 } else { conf.each } } else { a.limit }, 1, 100), context: bounded(a.context, 0, 10), brief: !(a.detail ?? !conf.brief), exact: !(a.fold ?? conf.fold), wide: conf.wide
+            }
+            if a.docs is .Some(names) {
+                if part == "code" { fail Refused { why: "$name: 'docs' lists documents: it goes with documents only (where: docs)" } }
+                return grep_listed(mut c, g, names, ask_, mut led)?
+            }
+            let shut = if part == "docs" { "" } else { led.shut(g, name) }
+            if !shut.is_empty() && part == "code" { fail Refused { why: shut } }
+            let found = grep(mut c, g, only, ask_, part != "docs" && shut.is_empty(), part != "code", mut led)?
+            if shut.is_empty() { found } else { "$found\n(code was not searched. $shut)" }
         }
-        "code_read" => code_read(mut c, g, a.path, bounded(a.line, 0, 10_000_000), bounded(a.lines, 1, 400))?
-        "docs_get" => docs_get(mut c, g, a.path, bounded(a.line, 0, 10_000_000), bounded(a.lines, 1, 400), a.section, a.whole)?
+        "code_read" => {
+            let shut = led.shut(g, name)
+            if !shut.is_empty() { fail Refused { why: shut } }
+            code_read(mut c, g, a.path, bounded(a.line, 0, 10_000_000), bounded(a.lines, 0, 400), mut led)?
+        }
+        "docs_get" => docs_get(mut c, g, a.path, bounded(a.line, 0, 10_000_000), bounded(a.lines, 0, 400), a.section, a.whole, conf.reading, mut led)?
         "graph_explain" => { let b = build_of(mut c)?; explain(mut c, b, g, only, a.symbol)? }
         "graph_affected" => { let b = build_of(mut c)?; affected(mut c, b, g, only, a.symbol, bounded(a.depth, 1, 4))? }
-        "contracts_search" => contracts(mut c, g, a.query)?
+        "contracts_search" => {
+            let found = contracts(mut c, g, a.query)?
+            if found != NO_ROUTE { return found }
+            // people ask in their own words and routes have the names of the code: the nearest controllers stand in
+            let s = shelf(mut c, g, [])?
+            let bodies: Vec<str> = []
+            for h in rank(mut c, s, !g.all, terms_of(a.query), [], 5)?.hits { if s.docs.get_view(h.id) is .Some(d) { bodies.push(body_of(mut c, d.hash)?) } }
+            let b = brain_of(mut c, brain)?
+            defer b.release()
+            let out = ""
+            let near = std.sync.Shared.with(b) { x => controllers_for(x.code, g, a.query, bodies) }
+            for n in near {
+                let some = contracts(mut c, g, n)?
+                if some != NO_ROUTE { out.push("\n\n### $n\n$some") }
+            }
+            if out.is_empty() { found } else { "(no route holds every word of '${short(a.query, 200)}'; the routes of the controllers that fit these words best, by their names and by the documents:)$out" }
+        }
         "connections" => connections(mut c, g, a.service)?
         "problems" => problems(mut c, g, a.project)?
         "co_change" => together(g, conf.history, a.file, only, bounded(if a.limit == 0 { 15 } else { a.limit }, 1, 100))?
@@ -73,7 +115,7 @@ priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<st
             if a.unused {
                 let spare = std.sync.Shared.with(b) { x => suspects(x.graph, x.graph.seen(g, []), only) }
                 unused(mut c, g, spare)?
-            } else { std.sync.Shared.with(b) { x => repo_map(x.graph, x.graph.seen(g, only), all, bounded(a.budget, 300, 8000)) } }
+            } else { std.sync.Shared.with(b) { x => repo_map(x.graph, x.graph.seen(g, only), all, bounded(if a.budget == 0 { 1500 } else { a.budget }, 300, 8000)) } }
         }
         "review_context" => {
             let changes = changes_of(a)?
@@ -87,80 +129,90 @@ priv fn run(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<st
             let b = brain_of(mut c, brain)?
             defer b.release()
             let r = std.sync.Shared.with(b) { x => try file_info(mut c, x.graph, g, conf.sources, a.path, a.route) }
-            r?
+            let said = r?
+            // each block begins with its file
+            for row in std.text.lines(said) { if !row.contains(" ") && (try row.find(":")) is .Ok(at) { led.place(row[0..at].clone(), row[at + 1..row.len()].clone(), 0, false) } }
+            said
         }
         "version" => {
             let s = shelf(mut c, g, [])?
             let seen: Vec<str> = []
             for d in s.docs.values_view() { if !has(seen, d.project) { seen.push(d.project.clone()) } }
             seen.sort()
-            "Knowledge Index Blood $VERSION, index build ${build_of(mut c)?}, ${s.docs.len()} documents you may see, in: ${std.text.join(seen, ", ")}"
+            "Knowledge Index Blood $VERSION, index build ${build_of(mut c)?}, ${s.docs.len()} documents you may see, in: ${std.text.join(seen, ", ")}${if g.all { "; ${conf.aliases.len()} aliases" } else { "" }}. License AGPL-3.0-or-later, source $SOURCE"
         }
         _ => fail Refused { why: "no such tool: $name" }
     }
 }
 
 pub const VERSION: str = "0.4.0"
+priv const SOURCE: str = "https://github.com/xamresor/knowledge-index-blood"
+/// The tools that report each place they read; the others name theirs in the text.
+priv const REPORTING: [str; 9] = ["search", "grep", "code_grep", "code_read", "docs_get", "file_info", "version", "inbox_list", "inbox_put"]
+
+priv fn switched_off(tool: str) -> str { "$tool: switched off on this server (KI_TOOLS_OFF)." }
 
 /// A call inside another one, with the same caller's rights. Its answer comes whole.
-priv fn inner(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, tool: str, args: Option<std.json.Value>, mut trail: Vec<Step>) -> Result<str, str>
+priv fn inner(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, tool: str, args: Option<std.json.Value>, mut trail: Vec<Step>, mut led: Ledger) -> Result<str, str>
     needs { Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, tls.Tls, http.Client }
 {
     if tool == "batch" || tool == "run_code" || tool == "inbox_put" { return .Err("'$tool' cannot be called from inside another call") }
     let raw = match args { .Some(v) => if v.is_null() { "{}" } else { v.encode() }, .None => "{}" }
-    let .Ok(given) = try std.json.decode<std.Map<str, std.json.Value>>(raw) else { return .Err("$tool: the arguments are not an object") }
+    let .Ok(sent) = try std.json.decode<std.Map<str, std.json.Value>>(raw) else { return .Err("$tool: the arguments are not an object") }
+    let (tool, given) = plain_form(tool, sent)
+    raw = std.json.encode(given)
     for p in ["page", "page_length", "cursor"] { if given.contains(p) { return .Err("$tool: no '$p' here, the answer comes whole") } }
+    if given.contains("provenance") { return .Err("$tool: no 'provenance' here, ask for it in the call around this one") }
     let wrong = fault(tool, given)
     if !wrong.is_empty() { return .Err(wrong) }
     let r: Result<str, str> = match (try std.json.decode<Args>(raw)) {
-        .Ok(a) => try { .Ok(clean(run(mut c, conf, brain, g, tool, a)?)) } catch { Refused { why } => .Err("$tool: $why"), e => .Err("$tool: ${told(e, conf.debug && g.all)}") }
+        .Ok(a) => try { .Ok(clean(run(mut c, conf, brain, g, tool, a, mut led)?)) } catch { Refused { why } => .Err("$tool: $why"), e => .Err("$tool: ${told(e, conf.debug && g.all)}") }
         .Err(e) => .Err("$tool: bad arguments: ${e.field ?? "value"}, expected ${e.expected}")
     }
     trail.push(Step { tool: tool.clone(), about: about_of(given, conf.words), ok: r is .Ok(_) })
     r
 }
 
-priv fn batch(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, calls: [Ask], mut trail: Vec<Step>) -> str
+priv fn batch(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, calls: [Ask], mut trail: Vec<Step>, mut led: Ledger) -> str
     needs { Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, tls.Tls, http.Client } fails { Refused }
 {
-    if calls.is_empty() || calls.len() > 10 { fail Refused { why: "batch takes 1 to 10 calls, not ${calls.len()}" } }
+    if calls.is_empty() || calls.len() > conf.batch { fail Refused { why: "batch takes 1 to ${conf.batch} calls, not ${calls.len()}" } }
     let out = ""
     for i in 0..calls.len() {
         Log.line(.Debug, "batch [${i + 1}] ${short(calls[i].tool, 60)}")
         let shown = match calls[i].args { .Some(v) => v.encode(), .None => "{}" }
         if i > 0 { out.push("\n\n") }
-        out.push("=== [${i + 1}] ${calls[i].tool} ${short(shown, 300)} ===\n${match inner(mut c, conf, brain, g, calls[i].tool, calls[i].args, mut trail) { .Ok(t) => t, .Err(e) => "(error: $e)" }}")
+        out.push("=== [${i + 1}] ${calls[i].tool} ${short(shown, 300)} ===\n${match inner(mut c, conf, brain, g, calls[i].tool, calls[i].args, mut trail, mut led) { .Ok(t) => t, .Err(e) => "(error: $e)" }}")
     }
     out
 }
 
-priv fn run_code(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, code: str, mut trail: Vec<Step>) -> str
+priv fn run_code(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, code: str, mut trail: Vec<Step>, mut led: Ledger) -> str
     needs { Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, tls.Tls, http.Client } fails { Refused }
 {
     if conf.sandbox.is_empty() { fail Refused { why: "this server has no sandbox for programs (KI_SANDBOX_SOCKET)" } }
     if code.char_count() > 20_000 { fail Refused { why: "the program is longer than 20000 characters" } }
-    let box_ = provide { std.sys.Unix.Live } { match (try sandbox_open(conf.sandbox, code)) { .Ok(b) => b, .Err(e) => { Log.line(.Error, "the sandbox: ${e.why}"); fail e } } }
+    let box_ = provide { std.sys.Unix.Live } { match (try sandbox_open(conf.sandbox, code, conf.program)) { .Ok(b) => b, .Err(e) => { Log.line(.Error, "the sandbox: ${e.why}"); fail e } } }
     defer box_.close()
     // the sandbox keeps the program's own time; this is for one that stopped answering
-    let until = std.sys.Clock.now() + (PROGRAM_SECONDS + 10) * 1_000_000_000
+    let until = std.sys.Clock.now() + (conf.program.seconds + 10) * 1_000_000_000
     loop {
         let s = box_.hear(until)?
-        if s.done { return told_end(s) }
+        if s.done { return told_end(s, conf.program.out) }
         Log.line(.Debug, "run_code calls ${short(s.call, 60)}")
         let from = std.sys.Clock.now()
-        let r = inner(mut c, conf, brain, g, s.call, s.args, mut trail)
+        let r = inner(mut c, conf, brain, g, s.call, s.args, mut trail, mut led)
         box_.say(answer_line(r))?
         until += std.sys.Clock.now() - from
     }
 }
 
-priv fn search(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, only: [str], a: Args) -> str
-    needs { Log, std.sys.Net, std.sys.Poll, tls.Tls, http.Client } fails { pg.Error }
+priv fn search(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, g: Grantee, only: [str], a: Args, mut led: Ledger) -> str
+    needs { Log, std.sys.Net, std.sys.Poll, tls.Tls, http.Client } fails { pg.Error, Refused }
 {
-    let q = if a.q.is_empty() { a.query.clone() } else { a.q.clone() }
-    if q.trim().is_empty() { return "(ask something: 'q' is empty)" }
-    let terms = terms_of(q)
-    let want = bounded(if a.limit == 0 { 5 } else { a.limit }, 1, 20)
+    let asked = if a.q.is_empty() { a.query.clone() } else { a.q.clone() }
+    if asked.trim().is_empty() { return "(ask something: 'q' is empty)" }
+    let want = bounded(if a.limit == 0 { 5 } else { a.limit }, 1, 50)
     let from: Vec<str> = []
     for p in only { from.push(p.clone()) }
     if !a.scope.is_empty() {
@@ -169,26 +221,61 @@ priv fn search(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex
         from = [one]
     }
     let s = shelf(mut c, g, from)?
+    let q = asked.clone()
+    if a.expand_aliases {
+        for w in added(asked, conf.aliases) {
+            // the table knows names of every project: a limited caller is told of those its own documents hold
+            if g.all || word_held(mut c, s, w)? { q.push(" $w") }
+        }
+    }
+    let note = if q == asked { "" } else { "[alias expansion: '${short(asked, 200)}' -> '${short(q, 300)}']\n" }
+    let terms = terms_and_phrases(q)
+    let mode = if a.mode.is_empty() { "auto" } else { a.mode.clone() }
     let down = ""
-    let vector = vector_of(conf.embed, conf.model, q) catch {
+    let vector = if mode == "lex" { "" } else { vector_of(conf.embed, conf.model, q) catch {
         http.ClientError.Request { kind, .. } => { down = "$kind"; "" }
         http.ClientError.Response { status, kind, .. } => { down = "HTTP $status $kind"; "" }
         std.json.Bad { .. } => { down = "an answer it cannot read"; "" }
+    } }
+    if !down.is_empty() {
+        if mode != "auto" { Log.line(.Warn, "the vector server gave $down"); fail Refused { why: "search: mode '$mode' needs the vector server, and it gave $down. Ask with mode: lex, or leave 'mode' out" } }
+        Log.line(.Warn, "the vector server gave $down, this search goes by words only")
     }
-    if !down.is_empty() { Log.line(.Warn, "the vector server gave $down, this search goes by words only") }
     let near: Vec<i64> = if vector.len() > 2 { nearest(mut c, s, vector, conf.model, 20)? } else { [] }
-    let f = rank(mut c, s, !g.all, terms, near, std.num.max(want, 5))?
-    let out = ""
+    let f = rank(mut c, s, !g.all, terms, near, std.num.max(want, 5), mode == "vec", a.refuse ?? conf.refuse, conf.strict)?
+    let refused: bool = f.weak && !f.hits.is_empty() && (a.refuse ?? conf.refuse)
+    let out = note.clone()
     if a.domain != "code" {
+        let brief: bool = !a.explain && !(a.detail ?? !conf.brief)
         out.push("Documents:")
-        if f.weak { out.push("\n(weak: the best hit holds few of the question's words, probably not the answer)") }
+        if refused { out.push("\n[not found: no document answers this well enough, the best one holds few of the question's words. The nearest below are weak, probably not the answer: search with other words, or pass refuse: false for all that is near]") }
+        else if f.weak && !f.hits.is_empty() { out.push("\n(weak: the best hit holds few of the question's words, probably not the answer)") }
         if !f.missing.is_empty() { out.push("\n(in no document: ${std.text.join(f.missing, ", ")})") }
         if !down.is_empty() { out.push("\n(by words only: the vector server gave $down)") }
         if f.hits.is_empty() { out.push("\n(nothing found)") }
-        for i in 0..std.num.min(f.hits.len(), want) {
+        let names = Names.new([])
+        if brief { names = if from.is_empty() { names_of(s) } else { names_of(shelf(mut c, g, [])?) } }
+        for i in 0..std.num.min(f.hits.len(), if refused { std.num.min(want, 3) } else { want }) {
             let .Some(d) = s.docs.get_view(f.hits[i].id) else { continue }
-            let p = spot(body_of(mut c, d.hash)?, terms)
+            let score = 1.0 / (i.to_f64() + 1.0)
+            if score < a.min_score { break }
+            let body = body_of(mut c, d.hash)?
+            let p = spot(body, terms)
+            led.place(d.project, d.path, p.line, true)
+            if brief {
+                let rows = std.text.lines(body)
+                let way = match part_at(rows, headings(rows), p.line) { .Some(x) => " [${short(way_of(x.path), 80)}]", .None => "" }
+                let line = if p.lines.is_empty() { "" } else { short(p.lines[0].trim(), 160) }
+                out.push("\n${names.short(d.project, d.path)}:${p.line}$way $line")
+                // the first hit answers a small question on the spot
+                if i == 0 && !refused { for k in 1..std.num.max(p.lines.len(), 1) { out.push("\n  | ${p.lines[k]}") } }
+                continue
+            }
             out.push("\n${i + 1}. ki-${d.project}/${d.path}:${p.line}  ${d.title}")
+            if a.explain {
+                let (word, points, near_) = f.traces[i]
+                out.push("\n   Explain: words ${if word > 0 { "rank=$word bm25=${hundredths(points)}" } else { "none" }} | vectors ${if near_ > 0 { "rank=$near_" } else { "none" }} | together rank=${i + 1} rrf=${hundredths(f.hits[i].score * 100.0)}% score=${hundredths(score)}")
+            }
             if !p.section.is_empty() { out.push("\n   Section: ${p.section}") }
             for l in p.lines { out.push("\n   | $l") }
         }
@@ -200,18 +287,30 @@ priv fn search(mut c: pg.Conn, conf: Conf, brain: std.sync.Shared<std.sync.Mutex
         }
         let b = brain_of(mut c, brain)?
         defer b.release()
-        let code_ = std.sync.Shared.with(b) { x => try search_code(mut c, x.code, g, only, q, bodies, bounded(a.functions, 0, 5)) }
-        if !out.is_empty() { out.push("\n\n") }
-        out.push("Code:\n${code_?}")
+        let many = if led.shut(g, "search").is_empty() { bounded(a.functions, 0, 5) } else { 0 }
+        let room = bounded(if a.budget == 0 { 1500 } else { a.budget }, 300, 8000) * 4
+        let code_ = std.sync.Shared.with(b) { x => try search_code(mut c, x.code, g, only, asked, bodies, many, room, mut led) }
+        let said = "Code:\n${code_?}"
+        // documents that do not answer stand below the code
+        out = if a.domain == "code" { said } else if refused { "$said\n\n$out" } else { "$out\n\n$said" }
     }
     out
 }
 
+/// Two digits after the point.
+priv fn hundredths(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_i64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}
+
 /// One page of a call's answer. `raw`: the arguments as they came.
-priv fn reply(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, g: Grantee, tool: str, raw: str) -> Answer
+priv fn reply(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, g: Grantee, tool_: str, raw_: str) -> Answer
     needs { Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
 {
-    let given = match (try std.json.decode<std.Map<str, std.json.Value>>(raw)) { .Ok(m) => m, .Err(_) => return Answer { bad: true, text: "the arguments are not a JSON object" } }
+    let sent = match (try std.json.decode<std.Map<str, std.json.Value>>(raw_)) { .Ok(m) => m, .Err(_) => return Answer { bad: true, text: "the arguments are not a JSON object" } }
+    let (tool, given) = plain_form(tool_, sent)
+    let raw = std.json.encode(given)
+    if has(conf.off, tool) { return Answer { bad: true, text: switched_off(tool) } }
     let wrong = fault(tool, given)
     if !wrong.is_empty() { return Answer { bad: true, text: wrong } }
     let about = about_of(given, conf.words)
@@ -239,16 +338,30 @@ priv fn reply(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<
         size = m.size
         sum = m.sum.clone()
     }
+    let led = Ledger {}
     let a = match (try std.json.decode<Args>(asked)) { .Ok(x) => x, .Err(e) => return Answer { bad: true, text: "bad arguments: ${e.field ?? "value"}, expected ${e.expected}" } }
+    let facts = ""
+    let told_ = ""
     let text_ = try {
         let c = take_conn(conf, idle)?
         defer give_back(idle, move c)
-        let r = match tool { "batch" => batch(mut c, conf, brain, g, a.calls, mut trail)?, "run_code" => run_code(mut c, conf, brain, g, a.code, mut trail)?, _ => run(mut c, conf, brain, g, tool, a)? }
-        clean(r)
-    } catch { Refused { why } => return Answer { bad: true, text: why, trail, about }, e => return Answer { bad: true, text: told(e, conf.debug && g.all), trail, about } }
-    let long = bounded(if size == 0 { PAGE } else { size }, 1000, 50_000)
+        let r = match tool { "batch" => batch(mut c, conf, brain, g, a.calls, mut trail, mut led)?, "run_code" => run_code(mut c, conf, brain, g, a.code, mut trail, mut led)?, _ => run(mut c, conf, brain, g, tool, a, mut led)? }
+        let t = clean(r)
+        let (f, more) = origin(mut c, g, conf.sources, t, mut led, wants_of(if now.provenance.is_empty() { a.provenance } else { now.provenance }).0)?
+        facts = f
+        told_ = more
+        t
+    } catch {
+        Refused { why } => return Answer { bad: true, text: why, trail, about, lines: led.lines.to_i64(), files: led.files }
+        e => { let why = told(e, conf.debug && g.all); return Answer { bad: true, text: why, trail, about, meta: meta_of(tool, why, "", if why.contains("longer than 20 seconds") { "timeout" } else if why.starts_with("The ") { "error" } else { "bad-request" }, conf.receipt, office.now_text()) } }
+    }
+    let long = bounded(if size == 0 { conf.page.to_i64() } else { size }, 1000, 50_000)
     let all = pages_of(text_, long)
-    if all.len() == 1 && page <= 1 { return Answer { bad: false, text: text_, trail, about } }
+    if !told_.is_empty() { told_ = "\n\n$told_" }
+    if all.len() == 1 && page <= 1 {
+        let whole = "$text_$told_"
+        return Answer { bad: false, text: whole, trail, about, meta: meta_of(tool, whole, facts, outcome_of(text_), conf.receipt, office.now_text()), lines: led.lines.to_i64(), files: led.files }
+    }
     let n = bounded(if page == 0 { 1 } else { page }, 1, 1_000_000)
     let is_now = sum_of(text_)
     if !sum.is_empty() && sum != is_now { return Answer { bad: true, text: "the answer has changed since the first page (the index was rebuilt): ask the question again" } }
@@ -260,7 +373,19 @@ priv fn reply(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<
             let next = write_mark(Mark { tool: tool.clone(), args: asked, page: n.to_i64() + 1, size: long.to_i64(), sum: is_now })
             "[page $n of ${all.len()}; the next one: page: ${n + 1}, or cursor: \"$next\"]"
         }
-    Answer { bad: false, text: "${all[n - 1].trim_end()}\n\n$end", trail, about }
+    let shown_ = "${all[n - 1].trim_end()}\n\n$end$told_"
+    // every page is made anew, so each counts its share of the lines of code
+    let share = (led.lines * all[n - 1].len() + text_.len() - 1) / std.num.max(text_.len(), 1)
+    Answer { bad: false, text: shown_, trail, about, meta: meta_of(tool, shown_, facts, "ok", conf.receipt, office.now_text()), lines: share.to_i64(), files: led.files }
+}
+
+/// `reply`, and a wrong call is marked as one.
+priv fn answer_to(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Brain>>>, idle: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>, g: Grantee, tool: str, raw: str) -> Answer
+    needs { Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client }
+{
+    let a = reply(conf, brain, idle, g, tool, raw)
+    if a.bad && a.meta.is_empty() { a.meta = meta_of(tool, a.text, "", "bad-request", conf.receipt, office.now_text()) }
+    a
 }
 
 priv fn told(e: pg.Error, full: bool) -> str needs { Log } {
@@ -313,7 +438,8 @@ priv fn plain_call(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.s
     let args = match p.arguments { .Some(v) => if v.is_null() { "{}" } else { v.encode() }, .None => "{}" }
     let no = std.sync.Shared.with_mutex(floor) { mut f => { f.count += 1; f.count } }
     let from = std.sys.Clock.now()
-    let got = ask_desks(floor, reserve, g.name, token, p.name, args, no, debug && g.all)
+    let left = std.sync.Shared.with_mutex(bureau) { mut b => b.meter.left(g.name, office.now_text()) }
+    let got = ask_desks(floor, reserve, g.name, token, p.name, args, no, debug && g.all, left)
     let ms = (std.sys.Clock.now() - from) / 1_000_000
     std.sync.Shared.with_mutex(bureau) { mut b => b.note_call(g.name, p.name, got, ms.to_i64(), "by /call") }
     Log.line(.Info, "#$no ${g.name} ${short(p.name, 60)} $ms ms by /call${if got.bad { ", refused or failed: ${short(got.text, 160)}" } else { "" }}")
@@ -322,7 +448,7 @@ priv fn plain_call(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.s
 
 /// One of the front's threads: the protocol. Its state is locked only while a message is read and while its answer is
 /// written; between them the thread waits for a desk, beside the others.
-priv layer Front(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.sync.Shared<std.sync.Mutex<u64>>, debug: bool, bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, house: str, server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>): http.WorkerHandler
+priv layer Front(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.sync.Shared<std.sync.Mutex<u64>>, debug: bool, bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, house: str, server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>, doors: std.sync.Shared<std.sync.Mutex<office.Doors>>, skills: Skills): http.WorkerHandler
     needs { Log, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, crypto.Crypto }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -334,6 +460,11 @@ priv layer Front(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.syn
             Log.line(.Warn, if token.is_empty() { "refused: no token" } else { "refused: an unknown token" })
             return http.Outcome.Reply(http.Response.text(401, "a valid token is needed").with_header("WWW-Authenticate", "Bearer"))
         }
+        let wait = std.sync.Shared.with_mutex(bureau) { mut b => b.calls.wait(g.name, std.sys.Clock.wall().ns / 1_000_000_000) }
+        if wait > 0 {
+            Log.line(.Warn, "${g.name}: too many questions in a minute (KI_CALL_LIMIT)")
+            return http.Outcome.Reply(http.Response.text(429, "too many questions in a minute, go on in $wait s").with_header("Retry-After", "$wait"))
+        }
         if meta.route_id == 5 { return http.Outcome.Reply(plain_call(floor, reserve, debug, bureau, g, token, req.body_bytes())) }
         http.Outcome.Reply(try {
             let outcome = std.sync.Shared.with_mutex(server) { mut st => st.handle_http(req)? }
@@ -342,12 +473,36 @@ priv layer Front(floor: std.sync.Shared<std.sync.Mutex<Floor>>, reserve: std.syn
                 let from = std.sys.Clock.now()
                 let no = std.sync.Shared.with_mutex(floor) { mut f => { f.count += 1; f.count } }
                 let tool = short(call.name, 60)
-                let got = ask_desks(floor, reserve, g.name, token, call.name, call.arguments_raw, no, debug && g.all)
+                let left = std.sync.Shared.with_mutex(bureau) { mut b => b.meter.left(g.name, office.now_text()) }
+                let got = ask_desks(floor, reserve, g.name, token, call.name, call.arguments_raw, no, debug && g.all, left)
                 let ms = (std.sys.Clock.now() - from) / 1_000_000
                 std.sync.Shared.with_mutex(bureau) { mut b => b.note_call(g.name, call.name, got, ms.to_i64(), "") }
                 Log.line(.Info, "#$no ${g.name} $tool $ms ms${if got.bad { ", refused or failed: ${short(got.text, 160)}" } else { "" }}")
                 let answer = if got.bad { mcp.Tool.Result.error(got.text) } else { mcp.Tool.Result.text(got.text) }
+                if !got.meta.is_empty() { answer.meta = try mcp.JsonObject.parse(got.meta) }
                 std.sync.Shared.with_mutex(server) { mut st => { let _ = st.reply_tool(sid, move answer); st.finish_http_response(move response) } }
+            } else if stream_id is .Some(sid) && event is .Some(e) {
+                std.sync.Shared.with_mutex(server) { mut st => {
+                    match e {
+                        .ListResources { .. } => {
+                            let items: Vec<mcp.Resource> = []
+                            for f in skills.files { items.push(mcp.Resource { uri: f.uri.clone(), name: f.name.clone(), mime_type: .Some(f.kind.clone()) }) }
+                            let _ = st.reply_resources(sid, mcp.Page { items })
+                        }
+                        .ReadResource { request } => match skills.find(request.uri) {
+                            .Some(i) => { let f = skills.files[i]; let _ = try st.reply_resource_contents(sid, [.Text { uri: f.uri.clone(), mime_type: .Some(f.kind.clone()), text: f.text.clone() }]) }
+                            .None => { let _ = st.reply_error(sid, jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: "unknown skill resource: ${short(request.uri, 200)}" }) }
+                        }
+                        .Request { request } => {
+                            let (good, bad) = skills.answer(request.method, if request.params is .Some(p) { p.as_str().to_owned() } else { "{}" })
+                            let made: Option<mcp.JsonObject> = if good.is_empty() { .None } else { try mcp.JsonObject.parse(good) }
+                            if made is .Some(o) { let _ = st.reply_raw(sid, o) }
+                            else { let _ = st.reply_error(sid, jsonrpc.RpcError { code: if bad.is_empty() { jsonrpc.ERR_METHOD_NOT_FOUND } else { jsonrpc.ERR_INVALID_PARAMS }, message: if bad.is_empty() { "Method not found: ${short(request.method, 80)}" } else { bad } }) }
+                        }
+                        _ => {}
+                    }
+                    st.finish_http_response(move response)
+                } }
             } else { std.sync.Shared.with_mutex(server) { mut st => st.finish_http_response(move response) } }
         } catch {
             mcp.http.Error { .. } => { Log.line(.Error, "the protocol layer failed on a message"); http.Response.status(500) }
@@ -376,11 +531,15 @@ priv layer Desk(conf: Conf, brain: std.sync.Shared<std.sync.Mutex<std.sync.Share
         }
         let .Some(g) = std.sync.Shared.with_mutex(people) { mut p => p.find(req.header("Authorization") ?? "") } else { return http.Outcome.Reply(http.Response.status(401)) }
         let .Ok(raw) = try std.text.from_utf8(req.body_bytes().to_vec()) else { return http.Outcome.Reply(http.Response.status(400)) }
+        if conf.no_source { g.source = false }
+        // the front counts: what this key may still read today
+        let left = pg.decode_i64(req.header("X-Left") ?? "") ?? -1
+        if left >= 0 { g.left = left; g.a_day = conf.a_day }
         let tool = req.header("X-Tool") ?? ""
         if Log.has(.Debug) { Log.line(.Debug, "#${req.header("X-Ask") ?? "?"} ${g.name} ${short(tool, 60)} ${short(raw, 500)}") }
         // for the tests: this word in a question breaks the process, as an error in the code would
         if !conf.break_on.is_empty() && raw.contains(conf.break_on) { assert false }
-        http.Outcome.Reply(http.Response.json(200, reply(conf, brain, idle, g, tool, raw)))
+        http.Outcome.Reply(http.Response.json(200, answer_to(conf, brain, idle, g, tool, raw)))
     }
 }
 
@@ -436,6 +595,23 @@ priv fn number(name: str, usual: i64, low: i64, high: i64) -> u64 needs { std.sy
     bounded(pg.decode_i64(std.sys.Env.var_non_empty(name) ?? "") ?? usual, low, high)
 }
 
+/// `on`, `1`, `true`, `yes`, and the other way round; anything else leaves the usual.
+priv fn switch(name: str, usual: bool) -> bool needs { std.sys.Env } {
+    match std.text.lower(std.sys.Env.var_non_empty(name) ?? "") { "on" | "1" | "true" | "yes" => true, "off" | "0" | "false" | "no" => false, _ => usual }
+}
+
+/// KI_TOOLS_OFF: names with commas or spaces.
+priv fn tools_off() -> Vec<str> needs { std.sys.Env } { std.text.split_whitespace((std.sys.Env.var_non_empty("KI_TOOLS_OFF") ?? "").replace(",", " ")) }
+
+/// A file that is not there is an empty table.
+priv fn aliases_at(path: str) -> Vec<Alias> needs { std.sys.Fs, Log } {
+    if path.is_empty() { return [] }
+    match (try std.sys.Fs.read(path)) {
+        .Ok(raw) => read_aliases(std.text.from_utf8_lossy(raw))
+        .Err(e) => { Log.line(.Warn, "the aliases cannot be read: ${e.kind}"); [] }
+    }
+}
+
 /// The process everybody talks to.
 priv fn front() -> str
     needs { Log, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, crypto.Crypto, http.HostLookup }
@@ -448,7 +624,7 @@ priv fn front() -> str
     let state_folder = std.sys.Env.var_non_empty("KI_STATE") ?? ""
     let keep = number("KI_JOURNAL_DAYS", 90, 0, 3650).to_i64()
     let book = if state_folder.is_empty() { office.Book.none() } else { office.Book.open(state_folder, keep)? }
-    let bureau = std.sync.Shared.new_mutex(Bureau { people: People.new(move people, state_folder), hall: office.Hall.new(), book: move book, from: office.now_text() })
+    let bureau = std.sync.Shared.new_mutex(Bureau { people: People.new(move people, state_folder), hall: office.Hall.new(), book: move book, from: office.now_text(), meter: Meter.open(number("KI_CODE_LINES_PER_DAY", 0, 0, 10_000_000).to_i64(), number("KI_CODE_FILES_ALERT", 200, 0, 1_000_000).to_i64(), state_folder), calls: Calls { limit: number("KI_CALL_LIMIT", 600, 0, 1_000_000).to_i64() } })
     defer { std.sync.Shared.release_mutex(move bureau) }
     let open_ = office.Doors.read("KI", "$ADMIN/sso")
     let ways = open_.about()
@@ -459,8 +635,11 @@ priv fn front() -> str
     let port = number("KI_PORT", 8901, 1, 65_000)
     let desks = number("KI_DESKS", 2, 1, 16)
     let workers = desks * number("KI_WORKERS", 6, 1, 64)
-    let session = mcp.Session.Config { instructions: .Some(GUIDE), ..mcp.Session.Config.new("knowledge-index-blood", VERSION.clone()) }
-    let server = mcp.http.Server.new(mcp.http.Server.Config { session, origin: .AllowList { origins: [] }, require_standard_headers: .IfPresent, max_message_bytes: 3_000_000 }, catalog()?)?
+    let skills = Skills.read(std.sys.Env.var_non_empty("KI_SKILLS") ?? "", switch("KI_MCP_SKILLS", true))
+    let skilled: bool = !skills.all.is_empty()
+    let extra: Option<mcp.JsonObject> = if skilled { .Some(mcp.JsonObject.parse("{\"$SKILLS\":{}}")?) } else { .None }
+    let session = mcp.Session.Config { instructions: .Some(GUIDE), extensions: extra, unhandled_requests: if skilled { .Forward } else { .Reject }, ..mcp.Session.Config.new("knowledge-index-blood", VERSION.clone()) }
+    let server = mcp.http.Server.new(mcp.http.Server.Config { session, origin: .AllowList { origins: [] }, require_standard_headers: .IfPresent, max_message_bytes: 3_000_000 }, catalog(tools_off(), number("KI_BATCH_MAX", 10, 1, 50), number("KI_PAGE_CHARS", PAGE, 1000, 50_000), skilled)?)?
     let limits = server.http_config()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
@@ -479,7 +658,7 @@ priv fn front() -> str
         let keepers = fork { keep_desks(floor, 0, desks + 1) }
         // no connection is kept: a desk that was started again must not be met through an old one
         let ended: Result<(), str> = provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }) } {
-            provide { http.SseHub.None, Front(floor, reserve, debug, bureau, house, state, doors) } {
+            provide { http.SseHub.None, Front(floor, reserve, debug, bureau, house, state, doors, skills) } {
                 scope {
                     let hands = fork { pool.run() }
                     let r: Result<(), str> = provide { http.WorkerLane.FromPool(pool) } {
@@ -512,6 +691,12 @@ priv fn desk() -> str
         sources: std.sys.Env.var_non_empty("KI_SOURCES") ?? "", history: std.sys.Env.var_non_empty("KI_COCHANGE") ?? "",
         inbox: std.sys.Env.var_non_empty("KI_INBOX") ?? "", sandbox: std.sys.Env.var_non_empty("KI_SANDBOX_SOCKET") ?? "",
         debug: (std.sys.Env.var_non_empty("KI_DEBUG") ?? "false") == "true", words: (std.sys.Env.var_non_empty("KI_JOURNAL_WORDS") ?? "false") == "true", break_on: std.sys.Env.var_non_empty("KI_TEST_BREAK") ?? "",
+        page: number("KI_PAGE_CHARS", PAGE, 1000, 50_000), off: tools_off(), batch: number("KI_BATCH_MAX", 10, 1, 50),
+        program: Allowance { seconds: number("KI_RUN_SECONDS", 20, 1, 120), calls: number("KI_RUN_CALLS", 30, 1, 200).to_i64(), out: number("KI_RUN_MAX_OUTPUT", 60_000, 1000, 500_000) },
+        reading: Reading { lines: number("KI_DOCS_READ_LINES", 40, 1, 400), whole: number("KI_DOCS_WHOLE_CHARS", 8_000, 0, 1_000_000), part: number("KI_DOCS_PART_CHARS", 0, 0, 1_000_000) },
+        brief: switch("KI_DOCS_BRIEF", false), refuse: switch("KI_DOCS_REFUSE", true), strict: switch("KI_REFUSE_UNKNOWN", true),
+        each: number("KI_DOCS_GREP_LINES", 5, 1, 100).to_i64(), wide: number("KI_DOCS_GREP_LINE_CHARS", 300, 60, 2000), fold: switch("KI_DOCS_GREP_FOLD", true), aliases: aliases_at(std.sys.Env.var_non_empty("KI_ALIASES") ?? ""),
+        no_source: switch("KI_NO_SOURCE", false), a_day: number("KI_CODE_LINES_PER_DAY", 0, 0, 10_000_000).to_i64(), receipt: std.sys.Env.var_non_empty("KI_RECEIPT_KEY") ?? "",
     }
     let people = std.sync.Shared.new_mutex(People.new(read_access(need("KI_ACCESS")?)?, std.sys.Env.var_non_empty("KI_STATE") ?? ""))
     defer { std.sync.Shared.release_mutex(move people) }

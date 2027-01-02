@@ -1,0 +1,73 @@
+/// How much code a key may read in a day, and a word in the log when somebody opens very many files. The front counts, so all
+/// desks share one number; it is kept in `code-lines.json` of KI_STATE, so a restart gives nobody a new day.
+namespace kib
+
+@derive(std.Json)
+priv struct DayLines { day: str = "", lines: std.Map<str, i64> = std.Map.new() }
+
+/// `limit`: lines a day, 0 = no limit. `alert`: files an hour, 0 = no word.
+pub struct Meter { limit: i64, alert: i64, file: str, now: DayLines, hour: str, files: std.Map<str, Vec<str>> }
+
+pub fn Meter.open(limit: i64, alert: i64, folder: str) -> Meter needs { std.sys.Fs } {
+    let m = Meter { limit, alert, file: if folder.is_empty() { "" } else { "$folder/code-lines.json" }, now: DayLines {}, hour: "", files: std.Map.new() }
+    if limit > 0 && !m.file.is_empty() {
+        if (try std.sys.Fs.read(m.file)) is .Ok(raw) {
+            if (try std.text.from_utf8_slice(raw)) is .Ok(t) { if (try std.json.decode<DayLines>(t)) is .Ok(d) { m.now = d } }
+        }
+    }
+    m
+}
+
+/// Lines this key has left today; -1 = nobody counts. `now`: the time as `2027-03-31T10:...`, UTC.
+pub fn Meter.left(m: Meter, who_: str, now: str) -> i64 {
+    if m.limit <= 0 { return -1 }
+    if m.now.day != now[0..10] { return m.limit }
+    std.num.max(m.limit - (m.now.lines.get_cloned(who_) ?? 0), 0)
+}
+
+/// Counts what an answer printed. Returns what the log should say, empty = nothing.
+pub fn Meter.charge(mut m: Meter, who_: str, lines: i64, files: [str], now: str) -> str needs { std.sys.Fs } {
+    if files.is_empty() { return "" }
+    if m.limit > 0 {
+        if m.now.day != now[0..10] { m.now = DayLines { day: now[0..10].clone() } }
+        m.now.lines.insert(who_.clone(), (m.now.lines.get_cloned(who_) ?? 0) + lines)
+        if !m.file.is_empty() { let _ = try std.sys.Fs.write_atomic(m.file, std.json.encode(m.now)) }
+    }
+    if m.alert <= 0 { return "" }
+    if m.hour != now[0..13] { m.hour = now[0..13].clone(); m.files = std.Map.new() }
+    let had = m.files.get_cloned(who_) ?? []
+    let was = had.len().to_i64()
+    for f in files { if !has(had, f) { had.push(f.clone()) } }
+    let is_now = had.len().to_i64()
+    m.files.insert(who_.clone(), had)
+    if was <= m.alert && is_now > m.alert { "user $who_ opened $is_now different code files in the hour ${m.hour}:00 UTC (alert above ${m.alert}; KI_CODE_FILES_ALERT)" } else { "" }
+}
+
+/// Questions of each key in the running minute: one that floods waits, the others go on.
+pub struct Calls { limit: i64, minute: i64 = -1, seen: std.Map<str, i64> = std.Map.new() }
+
+/// Counts one question. 0 = go on, else the seconds to wait. `now`: seconds. A limit of 0 counts nothing.
+pub fn Calls.wait(mut c: Calls, who_: str, now: i64) -> i64 {
+    if c.limit <= 0 { return 0 }
+    if c.minute != now / 60 { c.minute = now / 60; c.seen = std.Map.new() }
+    let n = (c.seen.get_cloned(who_) ?? 0) + 1
+    c.seen.insert(who_.clone(), n)
+    if n > c.limit { 60 - now % 60 } else { 0 }
+}
+
+test "a flood waits for the next minute" {
+    let c = Calls { limit: 2 }
+    assert c.wait("a", 60) == 0 && c.wait("a", 70) == 0 && c.wait("a", 75) == 45 && c.wait("b", 75) == 0 && c.wait("a", 120) == 0
+}
+
+test "a day has its lines and an hour its files" {
+    let m = Meter { limit: 10, alert: 1, file: "", now: DayLines {}, hour: "", files: std.Map.new() }
+    provide { std.sys.Fs.Empty } {
+        assert m.left("a", "2027-01-01T10:00:00Z") == 10
+        assert m.charge("a", 7, ["x"], "2027-01-01T10:00:00Z").is_empty()
+        assert m.left("a", "2027-01-01T11:00:00Z") == 3 && m.left("b", "2027-01-01T11:00:00Z") == 10
+        assert m.charge("a", 7, ["x", "y"], "2027-01-01T10:10:00Z").contains("2 different code files")
+        assert m.charge("a", 1, ["z"], "2027-01-01T10:11:00Z").is_empty()
+        assert m.left("a", "2027-01-01T11:00:00Z") == 0 && m.left("a", "2027-01-02T00:00:00Z") == 10
+    }
+}

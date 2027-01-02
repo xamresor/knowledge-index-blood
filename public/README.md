@@ -98,10 +98,28 @@ The hash of a key: `printf %s "the key" | sha256sum`. Then `docker restart` the 
 `KI_BLOOD_PORT` (8901), `KI_BLOOD_DESKS` (2 processes), `KI_BLOOD_WORKERS` (6 questions each), `KI_BLOOD_LOG` (info),
 `KI_BLOOD_DEBUG` (false), `KI_BLOOD_JOURNAL_DAYS` (90), `KI_BLOOD_JOURNAL_WORDS` (false). Keep processes x questions + 1 below 20, the connection limit of the database user.
 
+What an answer looks like: `KI_BLOOD_PAGE_CHARS` (6000), `KI_BLOOD_DOCS_BRIEF` (off; on: one line per document),
+`KI_BLOOD_DOCS_REFUSE` (on: says "not found" when no document answers), `KI_BLOOD_DOCS_WHOLE_CHARS` (8000),
+`KI_BLOOD_DOCS_READ_LINES` (40), `KI_BLOOD_ALIASES` (a file with old and new names, for example `/etc/kib/aliases.toml`, which lies in
+`ki-blood/access/`).
+
+```
+[[alias]]
+from = "oldshop"
+to = "shop-web"
+```
+
+What it lets out: `KI_BLOOD_TOOLS_OFF` (names of tools, with commas), `KI_BLOOD_NO_SOURCE` (on: nobody reads code, only names, files and
+lines), `KI_BLOOD_CODE_LINES_PER_DAY` (lines of code one key reads in a day, no limit), `KI_BLOOD_CODE_FILES_ALERT` (200 files an hour,
+then a line in the log and the journal), `KI_BLOOD_CALL_LIMIT` (600 questions a minute), `KI_BLOOD_BATCH_MAX` (10),
+`KI_BLOOD_RUN_CALLS` (30), `KI_BLOOD_RUN_SECONDS` (20), `KI_BLOOD_RUN_MAX_OUTPUT` (60000), `KI_BLOOD_MCP_SKILLS` (on).
+`KI_BLOOD_RECEIPT_KEY` with 32 characters or more puts a keyed sum under each answer. One key without source code: `"source": false`
+in its line of the access file, or the box on the admin page.
+
 ## Known gaps
 
-Saving files with `inbox_put` is off here. Also missing: `context` and `docs` of `grep`, `detail` and `budget` of `search`,
-`provenance`, aliases, single sign-on for agents, limits on reading code, add-ons.
+Saving files with `inbox_put` is off here. Also missing: single sign-on for agents and the paid add-ons. The whole comparison with the
+Python server: https://github.com/xamresor/knowledge-index-blood/blob/main/docs/parity.md
 
 It may crash. It starts again by itself and writes why: `docker compose -f compose.postgres.yml -f ki-blood/compose.blood.yml logs blood`.
 

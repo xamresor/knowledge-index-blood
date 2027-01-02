@@ -18,6 +18,8 @@ priv struct TokenRow {
     write: bool = false
     /// May it open the admin pages?
     admin: bool = false
+    /// May it read the code itself? `false`: answers with names, files and lines only.
+    source: bool = true
 }
 
 @derive(std.Json)
@@ -33,6 +35,10 @@ pub struct Grantee {
     rules: Vec<(str, Vec<Rule>)>
     write: bool = false
     admin: bool = false
+    source: bool = true
+    /// The lines of code left for today and the number a day has; -1 = nobody counts them (meter.blood).
+    left: i64 = -1
+    a_day: i64 = 0
 }
 
 /// The index writes some paths another way (`_index.md` is `index.md` there), so paths and rules are compared
@@ -112,7 +118,7 @@ pub fn read_access(path: str) -> Vec<Grantee> needs { std.sys.Fs } fails { std.s
     for t in file.tokens {
         let rules: Vec<(str, Vec<Rule>)> = []
         for r in t.rules { rules.push((r.project.clone(), read_rules(std.sys.Fs.read(r.file)?.to_str()?))) }
-        out.push(Grantee { name: t.name.clone(), sha256: std.text.lower(t.sha256), all: t.projects.contains("*"), projects: t.projects.clone(), rules, write: t.write, admin: t.admin })
+        out.push(Grantee { name: t.name.clone(), sha256: std.text.lower(t.sha256), all: t.projects.contains("*"), projects: t.projects.clone(), rules, write: t.write, admin: t.admin, source: t.source })
     }
     out
 }
@@ -138,13 +144,19 @@ pub fn People.refresh(mut p: People) needs { std.sys.Fs, Log } {
     let now = office.ring_stamp(p.folder)
     if now == p.stamp { return }
     p.stamp = now
-    match (try { office.read_ring(p.folder)? } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => { p.shut = true; Log.line(.Error, "keys.json cannot be read, nobody is let in until it can"); return } }) {
+    match (try { office.read_ring(p.folder)? } catch { std.sys.IoError { .. } | std.json.Bad { .. } | std.Malformed { .. } => {
+            // asked again with the next question: the disk may have been busy for a moment, and the file need not change after it
+            p.stamp = ""
+            if !p.shut { Log.line(.Error, "keys.json cannot be read, nobody is let in until it can") }
+            p.shut = true
+            return
+         } }) {
         r => { p.ring = r; p.shut = false }
     }
 }
 
 priv fn grantee_of(k: office.Key) -> Grantee {
-    Grantee { name: k.name.clone(), sha256: k.sha256.clone(), all: k.projects.contains("*"), projects: k.projects.clone(), rules: [], write: k.write, admin: k.admin }
+    Grantee { name: k.name.clone(), sha256: k.sha256.clone(), all: k.projects.contains("*"), projects: k.projects.clone(), rules: [], write: k.write, admin: k.admin, source: k.source }
 }
 
 /// Whose token this is, if it works today.

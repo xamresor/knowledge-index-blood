@@ -1,0 +1,96 @@
+/// The short name of a document: its file name without `.md`, when the caller sees one such document; else its path; else
+/// the project and the path. What an answer prints, `docs_get` and the list `docs` of `grep` take back.
+namespace kib
+
+pub struct Names { docs: Vec<(str, str)>, by_path: std.Map<str, Vec<u64>>, by_leaf: std.Map<str, Vec<u64>> }
+
+pub fn without_md(path: str) -> str { if std.text.lower(path).ends_with(".md") { path[0..path.len() - 3].clone() } else { path.clone() } }
+
+pub fn leaf_of(path: str) -> str { match (try path.rfind("/")) { .Ok(at) => path[at + 1..path.len()].clone(), .Err(_) => path.clone() } }
+
+/// `docs`: (project, path) of what the caller may see and of nothing else, so a name never tells of a hidden one.
+pub fn Names.new(move docs: Vec<(str, str)>) -> Names {
+    let n = Names { docs, by_path: std.Map.new(), by_leaf: std.Map.new() }
+    for i in 0..n.docs.len() {
+        let key = std.text.lower(without_md(n.docs[i].1))
+        n.by_leaf.push_entry(leaf_of(key), i)
+        n.by_path.push_entry(key, i)
+    }
+    n
+}
+
+pub fn names_of(s: Shelf) -> Names {
+    let docs: Vec<(str, str)> = []
+    for d in s.docs.values_view() { docs.push((d.project.clone(), d.path.clone())) }
+    Names.new(move docs)
+}
+
+/// A whole path first, then a file name, then the end of a path.
+priv fn Names.at(n: Names, key: str) -> Vec<u64> {
+    if n.by_path.get_cloned(key) is .Some(v) { return v }
+    let leaf = leaf_of(key)
+    let found = n.by_leaf.get_cloned(leaf) ?? []
+    if leaf == key { return found }
+    let out: Vec<u64> = []
+    for i in found { if "/${std.text.lower(without_md(n.docs[i].1))}".ends_with("/$key") { out.push(i) } }
+    out
+}
+
+pub fn Names.short(n: Names, project: str, path: str) -> str {
+    let full = without_md(path)
+    for t in [leaf_of(full), full.clone()] {
+        // an answer writes lines of its own that way
+        if t.is_empty() || t.starts_with("[") || t.starts_with("=") { continue }
+        let hit = n.resolve(t)
+        if hit.len() == 1 && n.docs[hit[0]].0 == project && n.docs[hit[0]].1 == path { return t.clone() }
+    }
+    "ki-$project/$path"
+}
+
+/// Letters and digits alone: the build writes `My Plan_v2.md` as `My-Plan-v2.md`.
+priv fn loose(s: str) -> str {
+    let out = ""
+    for c in std.text.lower(s).chars() { if std.text.is_alphanumeric(c) || c == '/' { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// The documents a name may mean: none, one, or several.
+pub fn Names.resolve(n: Names, name: str) -> Vec<u64> {
+    let t = std.text.trim_matches(name.trim().replace("qmd://", ""), "/")
+    if t.is_empty() || t.starts_with("#") { return [] }
+    if t.starts_with("ki-") && (try t.find("/")) is .Ok(at) {
+        let out: Vec<u64> = []
+        let key = std.text.lower(without_md(t[at + 1..t.len()].clone()))
+        for i in n.by_path.get_cloned(key) ?? [] { if n.docs[i].0 == t[3..at] { out.push(i) } }
+        if out.len() > 0 { return out }
+    }
+    let found = n.at(std.text.lower(without_md(t)))
+    if found.len() > 0 { return found }
+    let want = loose(without_md(t))
+    if want.is_empty() { return [] }
+    let out: Vec<u64> = []
+    for i in 0..n.docs.len() {
+        let have = loose(without_md(n.docs[i].1))
+        if have == want || have.ends_with("/$want") { out.push(i) }
+    }
+    out
+}
+
+pub fn Names.many(n: Names, name: str, found: [u64]) -> str {
+    let some: Vec<str> = []
+    for i in 0..std.num.min(found.len(), 5) { some.push("ki-${n.docs[found[i]].0}/${n.docs[found[i]].1}") }
+    "'$name' names ${found.len()} documents: ${std.text.join(some, ", ")}${if found.len() > 5 { " and ${found.len() - 5} more" } else { "" }}. Pass one of these paths."
+}
+
+test "the shortest name that leads back to the document" {
+    let n = Names.new([("shop", "guide.md"), ("vault", "guide.md"), ("shop", "deep/My-Plan-v2.md"), ("shop", "a/list.md"), ("shop", "b/list.md")])
+    assert n.short("shop", "deep/My-Plan-v2.md") == "My-Plan-v2"
+    assert n.short("shop", "a/list.md") == "a/list"
+    assert n.short("shop", "guide.md") == "ki-shop/guide.md"
+    assert n.resolve("guide").len() == 2
+    assert n.resolve("ki-vault/guide.md") == [1u64]
+    assert n.resolve("ki-vault/guide") == [1u64]
+    assert n.resolve("my plan_v2.md") == [2u64]
+    assert n.resolve("b/list") == [4u64]
+    assert n.resolve("nothing").is_empty() && n.resolve("").is_empty() && n.resolve("#ab").is_empty() && n.resolve("--").is_empty()
+}

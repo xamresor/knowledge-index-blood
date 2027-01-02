@@ -56,6 +56,25 @@ priv fn without_keys(line: str) -> str {
     out
 }
 
+pub const KEY_LINE: str = "[a line of a private key]"
+
+/// For every line: 0, or the number of the line where the private key it belongs to begins. An answer that starts in the
+/// middle of a key shows no BEGIN line, so `clean` alone would not know it.
+pub fn key_rows(rows: [str]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(rows.len(), 0)
+    let from: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].contains("-----BEGIN ") && rows[i].contains("PRIVATE KEY") { from = i + 1 }
+        if from == 0 { continue }
+        // a key that has no end stops where its letters do; its head (Proc-Type: ...) has a colon
+        let t = rows[i].trim()
+        if i + 1 > from && !t.contains("-----END ") && t.contains(" ") && !t.contains(":") { from = 0; continue }
+        out[i] = from
+        if t.contains("-----END ") { from = 0 }
+    }
+    out
+}
+
 pub fn clean(text: str) -> str {
     let seen = ""
     let any = false
@@ -94,4 +113,9 @@ test "keys and hidden characters do not leave the server" {
     assert clean("a\u{200B}b\u{E0041}c") == "abc"
     assert clean("x\n1| -----BEGIN RSA PRIVATE KEY-----\n2| MIIEpAIBAAKCAQEAabcd\n3| -----END RSA PRIVATE KEY-----\n4| after") == "x\n$REDACTED\n4| after"
     assert clean("plain\n\ntext\n") == "plain\n\ntext\n"
+}
+
+test "every line of a key is known by its place" {
+    assert key_rows(["a", "-----BEGIN PRIVATE KEY-----", "MIIE", "-----END PRIVATE KEY-----", "b"]) == [0u64, 2, 2, 2, 0]
+    assert key_rows(["-----BEGIN PRIVATE KEY-----", "MIIE", "the text goes on"]) == [1u64, 1, 0]
 }

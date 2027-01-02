@@ -1,0 +1,292 @@
+/// Where an answer came from: the files and documents its tools read, with the last commit, the commit of the line, size and
+/// sum of a file when the call asks for them (`provenance`). Facts only, nothing here is rated. It travels beside the text as
+/// `_meta["ki/provenance"]`, in the form of the Python server, and as a few lines of text when it was asked for.
+namespace kib
+
+/// One place an answer was taken from. `line` 0: the whole file.
+pub struct Place { project: str, path: str, line: u64, doc: bool }
+
+/// What the tools of one call report while they work.
+pub struct Ledger {
+    rows: Vec<Place> = []
+    /// Tools that name places only in their text.
+    plain: bool = false
+    told: bool = false
+    cut: bool = false
+    /// Lines of code the answer prints, and the files they are from: what the limits count.
+    lines: u64 = 0
+    files: Vec<str> = []
+}
+
+pub const PLACES_MAX: u64 = 200
+priv const LOOKED_MAX: u64 = 50
+priv const BLAMED_MAX: u64 = 30
+
+pub fn Ledger.place(mut l: Ledger, project: str, path: str, line: u64, doc: bool) {
+    l.told = true
+    for r in l.rows { if r.line == line && r.doc == doc && r.path == path && r.project == project { return } }
+    if l.rows.len() >= PLACES_MAX { l.cut = true; return }
+    l.rows.push(Place { project: project.clone(), path: path.clone(), line, doc })
+}
+
+/// The answer prints `n` lines of this file.
+pub fn Ledger.prints(mut l: Ledger, project: str, path: str, n: u64) {
+    l.lines += n
+    let key = "$project:$path"
+    if !has(l.files, key) { l.files.push(key) }
+}
+
+/// May this caller get lines of code now? Empty = yes, else what it is told.
+pub fn Ledger.shut(l: Ledger, g: Grantee, what: str) -> str {
+    if !g.source { return "$what: your access to this server has no source code. Ask with search, graph_explain, graph_affected or contracts_search: they answer with names, files and lines, not the code." }
+    if g.left >= 0 && l.lines.to_i64() >= g.left { return "$what: your ${g.a_day} lines of code for today are used up (they renew at 00:00 UTC). search, graph_explain, graph_affected and contracts_search still answer." }
+    ""
+}
+
+/// What was asked for: `git`, `blame`, `file`, `index`, several with commas, or `all`. The second value is a word that is none of them.
+pub fn wants_of(asked: str) -> (Vec<str>, str) {
+    let all = ["git", "blame", "file", "index"]
+    let out: Vec<str> = []
+    for raw in asked.split(",") {
+        let w = std.text.lower(raw.trim())
+        if w.is_empty() { continue }
+        if w == "all" { for x in all { if !has(out, x) { out.push(x.clone()) } }; continue }
+        if !has(all, w) { return (out, w) }
+        if !has(out, w) { out.push(w) }
+    }
+    (out, "")
+}
+
+// the fields stand in the order of the alphabet: the receipt is a sum over this text, and the Python side sorts it
+@derive(std.Json)
+priv struct FileFact {
+    modified: str
+    @std.Json(omit_empty: true)
+    sha256: Option<str> = .None
+    size: i64
+}
+@derive(std.Json)
+priv struct Source {
+    @std.Json(omit_empty: true)
+    blame: Option<Commit> = .None
+    @std.Json(omit_empty: true)
+    file: Option<FileFact> = .None
+    @std.Json(omit_empty: true)
+    git: Option<Commit> = .None
+    kind: str
+    line: Option<u64> = .None
+    path: str
+    project: str
+}
+@derive(std.Json)
+priv struct IndexFact {
+    @std.Json(omit_empty: true)
+    built: Option<str> = .None
+    ki: str
+}
+@derive(std.Json)
+priv struct ProjectFact {
+    @std.Json(omit_empty: true)
+    channel: Option<str> = .None
+    @std.Json(omit_empty: true)
+    commit: Option<str> = .None
+    project: str
+}
+@derive(std.Json)
+priv struct Origin {
+    coverage: str
+    @std.Json(omit_empty: true)
+    files_cut: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    index: Option<IndexFact> = .None
+    projects: Vec<ProjectFact>
+    sources: Vec<Source>
+    @std.Json(omit_empty: true)
+    sources_cut: Option<bool> = .None
+    version: i64 = 1
+}
+
+/// The places a text names as `project:path:line`. Tools over the graph only write them, so they are read back; each is
+/// checked against the caller's rights and, when the index holds the code, against its files.
+priv fn named_in(mut c: pg.Conn, g: Grantee, text_: str, mut l: Ledger) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found: Vec<Place> = []
+    let keys: Vec<str> = []
+    for raw in std.text.split_whitespace(text_) {
+        let w = std.text.trim_matches(std.text.trim_matches(raw, "()[],;`"), "\"'")
+        if !w.contains(":") || w.contains("://") { continue }
+        let (project, path, line) = split_place(w)
+        if project.is_empty() || line == 0 || !(path.contains("/") || path.contains(".")) || !g.sees(project, path) { continue }
+        if found.len() > PLACES_MAX { break }
+        keys.push("$project:$path")
+        found.push(Place { project, path, line, doc: false })
+    }
+    if found.is_empty() { return }
+    let known: Vec<str> = []
+    let r = ask(mut c, "SELECT project || ':' || path FROM code_files WHERE project || ':' || path = ANY ($$1::text[])", [list(keys)])?
+    for i in 0..r.len() { known.push(r.s(i, 0)) }
+    if known.is_empty() && !no_code_text(mut c)? { return }
+    for i in 0..found.len() { if known.is_empty() || has(known, keys[i]) { l.place(found[i].project, found[i].path, found[i].line, false) } }
+}
+
+/// The facts as JSON for `_meta` and as text; both empty when the answer names no place.
+pub fn origin(mut c: pg.Conn, g: Grantee, sources: str, text_: str, mut l: Ledger, wants: [str]) -> (str, str)
+    needs { Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, tls.Tls } fails { pg.Error }
+{
+    let told = l.told
+    if l.plain { named_in(mut c, g, text_, mut l)? }
+    if l.rows.is_empty() && !has(wants, "index") { return ("", "") }
+    let lean = !g.all || !g.source
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let out = Origin { coverage: if !l.plain { "complete" } else if told { "partial" } else { "code-sites" }, projects: [], sources: [] }
+    if l.cut { out.sources_cut = .Some(true) }
+    let looked = std.Map.new<str, u64>()       // file -> its first source
+    let blames: u64 = 0
+    let look = has(wants, "git") || has(wants, "blame") || has(wants, "file")
+    for r in l.rows {
+        // once more, whatever a tool reported
+        if !g.sees(r.project, r.path) { continue }
+        let s = Source { kind: if r.doc { "doc" } else { "code" }, line: if r.line > 0 { .Some(r.line) } else { .None }, path: r.path.clone(), project: r.project.clone() }
+        let known = false
+        for p in out.projects { if p.project == r.project { known = true } }
+        if !known { out.projects.push(ProjectFact { project: r.project.clone() }) }
+        if look {
+            let key = "${s.kind} ${r.project}:${r.path}"
+            let file: Option<str> = if r.doc { .None } else { code_folder(sources, r.project, r.path) }
+            if looked.get_cloned(key) is .Some(k) { s.git = out.sources[k].git.clone(); s.file = out.sources[k].file.clone() }
+            else if looked.len() >= LOOKED_MAX || std.sys.Clock.now() > until { out.files_cut = .Some(true); out.sources.push(move s); continue }
+            else {
+                looked.insert(key, out.sources.len())
+                if has(wants, "git") && file is .Some(f) { s.git = last_commit(f, !lean) }
+                if has(wants, "file") { s.file = file_fact(mut c, r, lean)? }
+            }
+            if has(wants, "blame") && r.line > 0 && file is .Some(f) {
+                if blames >= BLAMED_MAX { out.files_cut = .Some(true) } else { blames += 1; s.blame = blamed(f, r.line, !lean) }
+            }
+        }
+        out.sources.push(move s)
+    }
+    out.projects.sort_by({ a, b => a.project.cmp(b.project) })
+    if has(wants, "git") { for i in 0..out.projects.len() { heads_of(mut out.projects[i], out.sources, sources) } }
+    if has(wants, "index") { out.index = .Some(IndexFact { built: built_at(mut c), ki: "blood $VERSION" }) }
+    if out.sources.is_empty() && out.index is .None { return ("", "") }
+    (std.json.encode(out), if wants.is_empty() { "" } else { clean(told_origin(out)) })
+}
+
+/// The commit the server's checkout of a project stands at.
+priv fn heads_of(mut p: ProjectFact, all: [Source], sources: str) needs { Log, std.sys.Fs, std.sys.Process } {
+    for s in all {
+        if s.project != p.project || s.kind != "code" { continue }
+        let .Some(f) = code_folder(sources, s.project, s.path) else { continue }
+        let .Some(head) = git_at(f, ["rev-parse", "HEAD"]) else { return }
+        if head.trim().len() >= 40 { p.channel = .Some("local"); p.commit = .Some(head.trim().clone()) }
+        return
+    }
+}
+
+/// Size, time and sum of the text the index holds. A limited caller gets no sum: it would confirm a guess of a small file.
+priv fn file_fact(mut c: pg.Conn, p: Place, lean: bool) -> Option<FileFact> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let sql = if p.doc { "SELECT octet_length(t.doc), extract(epoch FROM d.modified_at)::bigint, encode(sha256(convert_to(t.doc, 'UTF8')), 'hex') FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection = 'ki-' || $$1 AND d.path = $$2 AND t.doc <> ''" }
+        else { "SELECT size, mtime::bigint, encode(sha256(convert_to(content, 'UTF8')), 'hex') FROM code_files WHERE project = $$1 AND path = $$2" }
+    let r = ask(mut c, sql, [text(p.project), text(p.path)])?
+    if r.len() == 0 { return .None }
+    .Some(FileFact { modified: std.time.format_rfc3339(std.time.Timestamp { ns: r.int(0, 1) * 1_000_000_000 }), sha256: if lean { .None } else { .Some(r.s(0, 2)) }, size: r.int(0, 0) })
+}
+
+/// When the last build ended. An older install does not let its reader look there: then nothing is said.
+priv fn built_at(mut c: pg.Conn) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match (try ask(mut c, "SELECT to_char(b.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM builds b JOIN meta m ON m.key = 'graph_build' AND m.value = b.id::text WHERE b.finished_at IS NOT NULL", [])) {
+        .Ok(r) => if r.len() > 0 { .Some(r.s(0, 0)) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn told_origin(o: Origin) -> str {
+    let out = "[provenance: coverage ${o.coverage}"
+    if o.index is .Some(i) { out.push(" · index KI ${i.ki}${match i.built { .Some(b) => ", built $b", .None => "" }}") }
+    out.push("]")
+    for p in o.projects { if p.commit is .Some(h) { out.push("\nproject ${p.project}: local @ ${h[0..12]}") } }
+    let shown: u64 = 0
+    let more: u64 = 0
+    let had: Vec<str> = []
+    for s in o.sources {
+        if s.git is .None && s.blame is .None && s.file is .None { continue }
+        let key = "${s.project}:${s.path}"
+        // the same file again says nothing new, unless the line has a commit of its own
+        if s.blame is .None && has(had, key) { continue }
+        had.push(key)
+        if shown == 30 { more += 1; continue }
+        shown += 1
+        let parts: Vec<str> = []
+        if s.git is .Some(x) { parts.push("commit ${x.told()}") }
+        if s.blame is .Some(x) { parts.push("line: ${x.told()}") }
+        if s.file is .Some(f) { parts.push("file ${f.size} bytes · modified ${f.modified}${match f.sha256 { .Some(h) => " · sha256 $h", .None => "" }}") }
+        out.push("\n${s.project}:${s.path}${match s.line { .Some(n) => ":$n", .None => "" }} — ${std.text.join(parts, " | ")}")
+    }
+    if more > 0 { out.push("\n(+$more more sources: the full list is in `_meta`)") }
+    if o.files_cut is .Some(_) { out.push("\n(not every file was looked at: a limit of files, lines or time was reached)") }
+    out
+}
+
+/// How a call ended, in one word, as the Python server says it in `_meta["ki/outcome"]`; a thing that is not there and one the
+/// caller may not see end the same way.
+pub fn outcome_of(text_: str) -> str {
+    let t = text_.trim()
+    if t.contains("\n") || !t.starts_with("(") || !t.ends_with(")") { return "ok" }
+    for p in ["(no ", "(nothing ", "(document not found"] { if t.starts_with(p) { return "empty" } }
+    "ok"
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    key: str
+    ki: str
+    @std.Json(omit_empty: true)
+    mac: Option<str> = .None
+    @std.Json(omit_empty: true)
+    provenance_sha256: Option<str> = .None
+    status: str
+    text_sha256: str
+    time: str
+    tool: str
+    version: i64 = 1
+}
+
+priv fn hex_sum(t: str) -> str { std.enc.hex_str(std.crypto.sha256(t)) }
+
+/// `_meta` of a result as JSON, empty = none. `key`: with 32 characters or more the answer carries a receipt, a keyed sum
+/// over its text, its sources, the tool and the time; the Python server's `receipt_check` accepts it.
+pub fn meta_of(tool: str, text_: str, facts: str, status: str, key: str, now: str) -> str {
+    let parts: Vec<str> = []
+    if status != "ok" { parts.push("\"ki/outcome\":{\"version\":1,\"status\":\"$status\"}") }
+    if !facts.is_empty() { parts.push("\"ki/provenance\":$facts") }
+    if key.len() >= 32 {
+        let r = Receipt { key: std.enc.hex_str(std.crypto.hmac_sha256(key, "ki-receipt-key-id"))[0..12].clone(), ki: "blood $VERSION", status: status.clone(), text_sha256: hex_sum(text_), time: now.clone(), tool: tool.clone() }
+        if !facts.is_empty() { r.provenance_sha256 = .Some(hex_sum(facts)) }
+        r.mac = .Some(std.enc.hex_str(std.crypto.hmac_sha256(key, std.json.encode(r))))
+        parts.push("\"ki/receipt\":${std.json.encode(r)}")
+    }
+    if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+test "the words of provenance" {
+    assert wants_of("git, FILE") == (["git", "file"], "")
+    assert wants_of("all").0.len() == 4
+    assert wants_of("git,colour").1 == "colour"
+    assert wants_of("").0.is_empty()
+}
+
+test "the limits on code: no source, nothing left" {
+    let g = Grantee { name: "a", sha256: "", all: true, projects: [], rules: [] }
+    let l = Ledger {}
+    l.prints("shop", "a.php", 5)
+    assert l.shut(g, "grep").is_empty()
+    assert l.shut(Grantee { source: false, ..g.clone() }, "grep").contains("no source code")
+    assert l.shut(Grantee { left: 5, a_day: 20, ..g.clone() }, "grep").contains("your 20 lines")
+    assert l.shut(Grantee { left: 6, a_day: 20, ..g.clone() }, "grep").is_empty()
+}
+
+test "an answer of one line in brackets is an empty one" {
+    assert outcome_of("(no matches)") == "empty"
+    assert outcome_of("(no matches)\nand more") == "ok"
+    assert outcome_of("text") == "ok"
+}

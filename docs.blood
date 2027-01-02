@@ -53,10 +53,87 @@ priv fn best(mut hits: Vec<Hit>, most: u64) {
     hits.truncate(most)
 }
 
-pub struct Found { hits: Vec<Hit>, weak: bool, missing: Vec<str> }
+/// Does a document of this shelf hold the word?
+pub fn word_held(mut c: pg.Conn, s: Shelf, word: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } { !holders(mut c, phrase_of(word), .Some(s))?.is_empty() }
 
-/// BM25 of every word, added up. `near`: the documents nearest by meaning, best first (empty = words only).
-pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], most: u64) -> Found needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+/// `traces`: for each hit its place among the words and among the vectors, from 1, 0 = not there; only `explain` reads it.
+pub struct Found { hits: Vec<Hit>, weak: bool, missing: Vec<str>, traces: Vec<(u64, f64, u64)> = [] }
+
+/// The words of a question and its "quoted" parts of two words or more, each of them one phrase.
+pub fn terms_and_phrases(q: str) -> Vec<str> {
+    let out = terms_of(q)
+    let parts = q.split("\"")
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        let p = std.text.join(std.text.split_whitespace(std.text.lower(parts[i])), " ")
+        if p.contains(" ") && !has(out, p) { out.push(p) }
+        i += 2
+    }
+    out
+}
+
+/// Is a text written mostly in Cyrillic letters?
+priv fn cyrillic(t: str) -> bool {
+    let n: i64 = 0
+    let all: u64 = 0
+    for (_, ch) in t.char_indices() {
+        all += 1
+        if all > 20_000 { break }
+        let k = ch; if k >= 0x400 && k <= 0x4ff { n += 1 } else if k >= 65 && k <= 90 || k >= 97 && k <= 122 { n -= 1 } }
+    n > 0
+}
+
+/// How many letters must change, come or go to make one word of the other.
+priv fn edits(a: str, b: str) -> u64 {
+    let x: Vec<std.text.Char> = []
+    for (_, ch) in a.char_indices() { x.push(ch) }
+    let row: Vec<u64> = []
+    for i in 0..x.len() + 1 { row.push(i) }
+    for (_, ch) in b.char_indices() {
+        let left = row[0]
+        row[0] += 1
+        for i in 0..x.len() {
+            let here = std.num.min(std.num.min(row[i], row[i + 1]) + 1, left + (if x[i] == ch { 0u64 } else { 1u64 }))
+            left = row[i + 1]
+            row[i + 1] = here
+        }
+    }
+    row[x.len()]
+}
+
+/// The same word with a slip or another ending: `postgress`, `deposits` for `deposit`; not `graphql` for `graph`.
+priv fn same_word(a: str, b: str) -> bool {
+    let n = a.char_count()
+    let m = b.char_count()
+    let (short_, long_) = if n < m { (n, m) } else { (m, n) }
+    if short_ >= 4 && long_ - short_ <= 2 && short_ * 4 >= long_ * 3 && (a.starts_with(b) || b.starts_with(a)) { return true }
+    let most: u64 = if n >= 8 { 2 } else { 1 }
+    long_ - short_ <= most && edits(a, b) <= most
+}
+
+/// Is this word, which no document holds, a thing the documents never mention? Not so for a number, for a slip or another form of
+/// a word they do hold, and for a joined name of known parts. An index without a list of its words never says so.
+priv fn unknown(mut c: pg.Conn, s: Shelf, term: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let parts = tokens_of(term)
+    for p in parts {
+        if digits(p) || parts.len() > 1 && word_held(mut c, s, p)? { continue }
+        let near = false
+        if p.char_count() >= 4 {
+            let r = ask(mut c, "SELECT word FROM (SELECT DISTINCT word, similarity(word, $$1) AS s FROM doc_words WHERE word % $$1) x ORDER BY s DESC, word LIMIT 40", [text(p)])?
+            // a slip for a word of a hidden document is not told
+            for i in 0..r.len() { if same_word(p, r.s(i, 0)) && word_held(mut c, s, r.s(i, 0))? { near = true; break } }
+        }
+        if !near { return true }
+    }
+    false
+}
+
+priv fn digits(t: str) -> bool { for (_, ch) in t.char_indices() { let k = ch; if k < 48 || k > 57 { return false } }; true }
+
+/// BM25 of every word, added up. `near`: the documents nearest by meaning, best first (empty = words only); `by_near`: they alone
+/// make the order. `judge` false: the nearest as they are, no second try by words alone.
+/// `strict`: a word nobody ever wrote makes the answer weak.
+pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], most: u64, by_near: bool = false, judge: bool = true, strict: bool = true) -> Found needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let sum = std.Map.new<i64, f64>()
     let held: Vec<(Vec<i64>, f64)> = []
     let missing: Vec<str> = []
@@ -68,7 +145,7 @@ pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], 
         if !j.is_empty() && !words.contains(j) { words.push(j) }
     }
     for i in 0..words.len() {
-        let p = phrase_of(words[i])
+        let p = if words[i].contains(" ") { Phrase { tokens: tokens_of(words[i]), prefix: false } } else { phrase_of(words[i]) }
         let all = holders(mut c, p, if limited { .Some(s) } else { .None })?
         let h = all.len().to_f64()
         let raw = std.f64.ln((s.total - h + 0.5) / (h + 0.5))
@@ -83,7 +160,7 @@ pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], 
         best(mut scored, 500)
         for d in scored { sum.insert(d.id, (sum.get_cloned(d.id) ?? 0.0) + d.score) }
         if i < terms.len() {
-            let gp = grade_phrase(words[i])
+            let gp = if words[i].contains(" ") { p.clone() } else { grade_phrase(words[i]) }
             if gp != p {
                 ids = []
                 for d in holders(mut c, gp, .None)? { if s.docs.contains(d.id) { ids.push(d.id) } }
@@ -96,7 +173,7 @@ pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], 
     for (id, score) in sum.entries() { by_word.push(Hit { id, score }) }
     best(mut by_word, 20)
     let cover = if by_word.is_empty() { 0.0 } else { coverage(held, by_word[0].id) }
-    let use_words = near.is_empty() || cover >= ENOUGH
+    let use_words = !by_near && (near.is_empty() || cover >= ENOUGH)
     let joined = std.Map.new<i64, f64>()
     let order: Vec<i64> = []
     if use_words { for i in 0..by_word.len() { order.push(by_word[i].id); joined.insert(by_word[i].id, 1.0 / (RRF + i.to_f64() + 1.0)) } }
@@ -109,13 +186,33 @@ pub fn rank(mut c: pg.Conn, s: Shelf, limited: bool, terms: [str], near: [i64], 
     hits.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
     hits.truncate(most)
     let first = if hits.is_empty() { 0.0 } else { coverage(held, hits[0].id) }
-    let weak = use_words && terms.len() > 2 && first < ENOUGH
-    if weak && cover >= ENOUGH && !near.is_empty() {
-        // the vectors pulled up a page that holds few of the words: the words alone answer better
-        by_word.truncate(most)
-        return Found { hits: by_word, weak: false, missing }
+    // what the vectors found alone is not measured by words, unless no word of the question is anywhere
+    let counted = use_words || by_near || by_word.is_empty()
+    let weak = counted && terms.len() > 2 && first < ENOUGH
+    if strict && terms.len() > 2 && !missing.is_empty() && !hits.is_empty() && ask(mut c, "SELECT 1 WHERE has_table_privilege(to_regclass('doc_words'), 'SELECT')", [])?.len() > 0 {
+        // a word nobody ever wrote makes the answer weak by itself; after a search by meaning only one in the script of the page
+        // counts, a Russian question about English pages shares no words with them
+        let script = if counted { false } else if s.docs.get_view(hits[0].id) is .Some(d) { cyrillic(body_of(mut c, d.hash)?) } else { false }
+        for w in missing { if (counted || cyrillic(w) == script) && unknown(mut c, s, w)? { return Found { traces: traces_of(hits, by_word, near), hits, weak: true, missing } } }
     }
-    Found { hits, weak, missing }
+    if judge && weak && !by_near && cover >= ENOUGH && !near.is_empty() {
+        // the vectors pulled up a page that holds few of the words: the words alone answer better
+        let only = by_word.clone()
+        only.truncate(most)
+        return Found { traces: traces_of(only, by_word, near), hits: only, weak: false, missing }
+    }
+    Found { traces: traces_of(hits, by_word, near), hits, weak, missing }
+}
+
+priv fn traces_of(hits: [Hit], by_word: [Hit], near: [i64]) -> Vec<(u64, f64, u64)> {
+    let out: Vec<(u64, f64, u64)> = []
+    for h in hits {
+        let at: (u64, f64, u64) = (0, 0.0, 0)
+        for i in 0..by_word.len() { if by_word[i].id == h.id { at.0 = i + 1; at.1 = by_word[i].score } }
+        for i in 0..near.len() { if near[i] == h.id { at.2 = i + 1 } }
+        out.push(at)
+    }
+    out
 }
 
 /// The share of the question's rare words that one document holds.
@@ -203,4 +300,10 @@ test "the best place of a document is where its words stand" {
     assert s.line == 7
     assert s.section == "## Two"
     assert spot("", ["x"]).line == 1
+}
+
+test "a slip and an ending are the same word, a longer name is not" {
+    assert same_word("postgress", "postgres") && same_word("залога", "залог") && same_word("recieve", "receive") == false
+    assert !same_word("graphql", "graph") && !same_word("unheard", "unload")
+    assert edits("kitten", "sitting") == 3 && cyrillic("Залог KI") && !cyrillic("deposit за")
 }

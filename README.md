@@ -31,7 +31,10 @@ Blood 0.0.30 and clang 21 on Linux.
 blood check --all-errors
 blood test
 blood build kib.main --release -o out-kib
+KIB_TEST_DB=postgres://login:password@127.0.0.1:5432/db python3 tests/test_parity.py ./out-kib
 ```
+
+The last line needs a Postgres with pgvector and pg_trgm. It makes a schema of its own there and removes it.
 
 `public/build.sh` packs the archive. `KIB_DOWNLOAD` names the folder it goes to.
 
@@ -54,6 +57,9 @@ blood build kib.main --release -o out-kib
 - `lex.blood`, `docs.blood` word search and ranking; `code.blood` code search; `graph.blood` graph, routes
 - `grep.blood` exact text, reading; `accents.blood` "Jurmala" finds "Jūrmala" (documents only); `pages.blood` pages
   and cursors: a cursor holds the question, not a place in memory, so rights are checked anew on every page
+- `names.blood` short names of documents; `parts.blood` headings and sections; `alias.blood` old names of things
+- `origin.blood` `provenance`, the outcome and the receipt in `_meta`; `meter.blood` lines of code a day, files an hour, questions
+  a minute; `skills.blood` skills over MCP, `skills/ki/SKILL.md` is the one shipped
 - `clean.blood` keys and invisible characters out of every answer
 
 ## Processes, crashes, log
@@ -90,6 +96,9 @@ the token itself. Keep `KI_DESKS` x `KI_WORKERS` + 1 below the connection limit 
 Rights are applied before the search, not after: hidden documents are not ranked, not counted in the word
 statistics and not reported as left out.
 
+A key with `"source": false` gets names, files and lines but no code; `KI_NO_SOURCE=on` does that to all. `KI_CODE_LINES_PER_DAY`
+limits the lines of code a key reads in a day. Settings that change answers: [public/README.md](public/README.md).
+
 An argument or a word a tool does not know is refused, never dropped. `specs()` in `tools.blood` is the one list: the
 client is told from it and calls are checked against it.
 
@@ -109,8 +118,7 @@ from one random number in a cookie of the browser, so the server keeps nothing b
 
 ## Known gaps
 
-- Missing arguments (refused by name): `context` and `docs` of `grep`, `detail`, `budget` of `search`, `provenance`.
-- Also missing: query aliases, skills over MCP, the limits on reading code, add-ons, OAuth for MCP clients.
+- Against the Python server, row by row: [docs/parity.md](docs/parity.md). Missing: the paid add-ons and OAuth for MCP clients.
 - After a crash the new process reads the graph again, so answers are late for some seconds under load (the slowest of
   315 with six kills in ten seconds: 7 s). Nobody is called when a process crashes: it is only in the log.
 - The sandbox server comes from `../knowledge-index-pg`; `deploy.sh` corrects its limits (dash takes one per `ulimit`).

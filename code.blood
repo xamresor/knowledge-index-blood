@@ -287,8 +287,28 @@ pub fn file_lines(mut c: pg.Conn, project: str, path: str) -> Vec<str> needs { s
 
 priv fn place(s: Sym) -> str { if s.line > 0 { "${s.project}:${s.src}:${s.line}" } else { "${s.project}:${s.src}" } }
 
-/// `docs`: the texts of the best documents for the question, best first. `bodies`: how many functions to print.
-pub fn search_code(mut c: pg.Conn, x: CodeIndex, g: Grantee, only: [str], q: str, docs: [str], bodies: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+/// The source of one function in an answer: where it stands and the lines shown.
+priv struct Body { project: str, path: str, line: u64, lines: u64, text: str }
+
+priv fn length_of(all: [Body], n: u64) -> u64 { let sum: u64 = 0; for i in 0..n { sum += all[i].text.len() }; sum }
+
+/// The names of the controllers closest to the words of a question, for a route nobody named exactly.
+pub fn controllers_for(x: CodeIndex, g: Grantee, q: str, docs: [str]) -> Vec<str> {
+    let seen: Vec<bool> = []
+    for r in x.rows { seen.push(g.sees(r.project, r.src)) }
+    let out: Vec<str> = []
+    for s in rank_code(x, seen, code_words(q), docs) {
+        let r = x.rows[s.at]
+        let name = if r.label.ends_with(".php") { r.label[0..r.label.len() - 4].clone() } else { r.label.clone() }
+        if (r.kind == "controller" || r.kind == "class" || r.kind == "file") && name.ends_with("Controller") && !has(out, name) { out.push(name) }
+        if out.len() == 3 { break }
+    }
+    out
+}
+
+/// `docs`: the texts of the best documents for the question, best first. `bodies`: how many functions to print. `room`: bytes
+/// the answer may take: the connections go first, then the functions but one, the matches stay.
+pub fn search_code(mut c: pg.Conn, x: CodeIndex, g: Grantee, only: [str], q: str, docs: [str], bodies: u64, room: u64, mut led: Ledger) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let words = code_words(q)
     let seen: Vec<bool> = Vec.filled(x.rows.len(), false)
     let mine: Vec<bool> = Vec.filled(x.rows.len(), false)
@@ -344,7 +364,9 @@ pub fn search_code(mut c: pg.Conn, x: CodeIndex, g: Grantee, only: [str], q: str
             if s.line <= rows.len() { out.push("\n    | ${short(rows[s.line - 1].trim(), 160)}") }
         }
     }
-    if bodies > 0 { out.push(functions(mut c, x, mine, strong, hits, std.num.min(bodies, 5))?) }
+    for h in hits { let r = x.rows[h.at]; led.place(r.project, r.src, r.line, false) }
+    let code_ = if bodies > 0 { functions(mut c, x, mine, strong, hits, std.num.min(bodies, 5))? } else { [] }
+    let ties = ""
     let three = ids_of(x, hits, 3)
     let e = ask(mut c, "SELECT source, target, relation FROM edges WHERE build_id = $$1::bigint AND relation = ANY ($$2::text[]) AND (source = ANY ($$3::text[]) OR target = ANY ($$3::text[])) ORDER BY seq", [build, text(NEAR), three])?
     for k in 0..std.num.min(hits.len(), 3) {
@@ -356,11 +378,36 @@ pub fn search_code(mut c: pg.Conn, x: CodeIndex, g: Grantee, only: [str], q: str
             if a == b || (a != me && b != me) || shown == 5 { continue }
             let .Some(o) = x.by_id.get_cloned(if a == me { b.clone() } else { a.clone() }) else { continue }
             if !mine[o] { continue }
-            if shown == 0 { out.push("\n\nConnections of ${x.rows[hits[k].at].label}:") }
+            if shown == 0 { ties.push("\n\nConnections of ${x.rows[hits[k].at].label}:") }
             shown += 1
-            out.push("\n  ${if a == me { "->" } else { "<-" }} ${e.s(i, 2)} ${x.rows[o].label} (${x.rows[o].kind}) ${place(x.rows[o])}")
+            ties.push("\n  ${if a == me { "->" } else { "<-" }} ${e.s(i, 2)} ${x.rows[o].label} (${x.rows[o].kind}) ${place(x.rows[o])}")
         }
     }
+    let note = ""
+    let keep = code_.len()
+    if (out.len() + length_of(code_, keep)) + ties.len() > room {
+        note = "\n\n(cut to the budget of ${room / 4} tokens: raise 'budget' for more)"
+        ties = ""
+        while keep > 1 && (out.len() + length_of(code_, keep)) > room { keep -= 1 }
+    }
+    for i in 0..keep {
+        let b = code_[i]
+        let text_ = b.text.clone()
+        if out.len() + text_.len() > room {
+            // the last one is shown in part when a good part fits
+            let left = if room > out.len() { room - out.len() } else { 0 }
+            if left < 300 { break }
+            text_ = cut(text_, left - 20)
+            text_ = "${text_[0..text_.rfind("\n") ?? 0]}\n...\n```"
+        }
+        if i == 0 { out.push("\n\nSource of the best matching functions:") }
+        led.place(b.project, b.path, b.line, false)
+        led.prints(b.project, b.path, std.num.min(b.lines, std.text.count(text_, "\n")))
+        out.push(text_)
+    }
+    if out.len() > room { out = cut(out, room); out = out[0..out.rfind("\n") ?? out.len()].clone() }
+    out.push(ties)
+    out.push(note)
     out
 }
 
@@ -368,7 +415,7 @@ priv const DULL: str = " construct middleware rule authorize cast to_array messa
 
 /// The functions most worth reading: those whose name fits, those of the best classes, and those that use several
 /// of the best matches at once.
-priv fn functions(mut c: pg.Conn, x: CodeIndex, mine: [bool], ranked: [Scored], hits: [Scored], want: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn functions(mut c: pg.Conn, x: CodeIndex, mine: [bool], ranked: [Scored], hits: [Scored], want: u64) -> Vec<Body> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let build = text("${x.build}")
     let score = std.Map.new<u64, f64>()
     for i in 0..std.num.min(ranked.len(), 180) { score.insert(ranked[i].at, ranked[i].score) }
@@ -405,7 +452,7 @@ priv fn functions(mut c: pg.Conn, x: CodeIndex, mine: [bool], ranked: [Scored], 
     let order: Vec<Scored> = []
     for (i, v) in value.entries() { order.push(Scored { at: i, score: v }) }
     by_score(mut order)
-    let out = ""
+    let out: Vec<Body> = []
     let taken: Vec<u64> = []
     let shown: u64 = 0
     let tried: u64 = 0
@@ -422,12 +469,12 @@ priv fn functions(mut c: pg.Conn, x: CodeIndex, mine: [bool], ranked: [Scored], 
         let (code_, last) = body_at(file_lines(mut c, s.project, s.src)?, s.line, 40)
         if code_.len() < 3 { continue }
         shown += 1
-        if out.is_empty() { out.push("\n\nSource of the best matching functions:") }
         let who_ = match cls { .Some(k) => "${x.rows[k].label}${if s.label.starts_with(".") { "" } else { "." }}${s.label}", .None => s.label.clone() }
-        out.push("\n\n$who_  ${place(s)}-$last\n```")
-        for l in code_ { out.push("\n$l") }
-        if last + 1 > s.line + code_.len() { out.push("\n... (${last + 1 - s.line - code_.len()} more lines)") }
-        out.push("\n```")
+        let body = "\n\n$who_  ${place(s)}-$last\n```"
+        for l in code_ { body.push("\n$l") }
+        if last + 1 > s.line + code_.len() { body.push("\n... (${last + 1 - s.line - code_.len()} more lines)") }
+        body.push("\n```")
+        out.push(Body { project: s.project.clone(), path: s.src.clone(), line: s.line, lines: code_.len(), text: body })
     }
     out
 }

@@ -1,0 +1,42 @@
+/// The journal on a real folder: a half-written line, and lines that were cut off its end.
+namespace office
+
+priv fn fresh(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = "/tmp/office-journal-$name"
+    for x in days(d) { std.sys.Fs.remove("$d/$x.jsonl")? }
+    std.sys.Fs.make_dir_all(d)?
+    d
+}
+
+test "after half a line the chain goes on, and only that line is named" {
+    provide { std.sys.Host } {
+        let d = fresh("half")?
+        let b = Book.open(d, 0)?
+        b.write(Entry { who: "a", act: "call", n: 0, at: "", prev: "" })
+        // the disk was full: half a line went out and the write failed
+        put_line("$d/${b.day}.jsonl", "{\"n\":2,\"at\":", false)?
+        b.broken = "full"
+        b.write(Entry { who: "b", act: "call", n: 0, at: "", prev: "" })
+        b.write(Entry { who: "c", act: "call", n: 0, at: "", prev: "" })
+        let c = check(d, b.last)
+        assert c.bad.len() == 1 && c.bad[0].contains("line 2 is not whole")
+        assert b.broken.is_empty()
+        let _ = fresh("half")?
+    }
+}
+
+test "lines cut off the end are seen by the server that wrote them" {
+    provide { std.sys.Host } {
+        let d = fresh("cut")?
+        let b = Book.open(d, 0)?
+        for who in ["a", "b", "c"] { b.write(Entry { who: who.clone(), act: "call", n: 0, at: "", prev: "" }) }
+        assert check(d, b.last).bad.is_empty()
+        let t = day_text(d, b.day) ?? ""
+        let rows = std.text.lines(t)
+        std.sys.Fs.write("$d/${b.day}.jsonl", std.bytes.of_str("${rows[0]}\n${rows[1]}\n"))?
+        assert check(d, b.last).bad.len() == 1
+        // nobody knows the end: the chain itself is whole
+        assert check(d, "").bad.is_empty()
+        let _ = fresh("cut")?
+    }
+}

@@ -1,0 +1,104 @@
+/// Skills over MCP (`io.modelcontextprotocol/skills`): how to use this server, as files an agent reads when it needs them.
+/// `KI_SKILLS` is a folder with one folder for each skill and a SKILL.md in it. They are read once, at the start.
+namespace kib
+
+pub const SKILLS: str = "io.modelcontextprotocol/skills"
+priv const TTL: i64 = 300_000
+
+@derive(std.Json)
+priv struct SkillFile { uri: str, digest: str, size: u64 }
+@derive(std.Json)
+pub struct Skill { uri: str, frontmatter: std.Map<str, str>, resources: Vec<SkillFile> }
+pub struct Shown { uri: str, name: str, kind: str, text: str }
+pub struct Skills { all: Vec<Skill>, files: Vec<Shown> }
+
+/// The `key: value` lines at the head of a SKILL.md; what stands further in goes to the key above it.
+priv fn head_of(text: str) -> std.Map<str, str> {
+    let out = std.Map.new<str, str>()
+    if !text.starts_with("---\n") { return out }
+    let key = ""
+    for line in std.text.lines(text[4..text.len()]) {
+        if line.starts_with("---") { return out }
+        if !line.is_empty() && !line.starts_with(" ") && !line.starts_with("\t") && (try line.find(":")) is .Ok(at) {
+            key = line[0..at].trim()
+            let v = line[at + 1..line.len()].trim()
+            if v.len() > 1 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) { v = v[1..v.len() - 1].clone() }
+            out.insert(key.clone(), v)
+        } else if !key.is_empty() && !line.trim().is_empty() {
+            let had = out.get_cloned(key) ?? ""
+            out.insert(key.clone(), if had.is_empty() { line.trim().clone() } else { "$had\n$line" })
+        }
+    }
+    std.Map.new()
+}
+
+priv fn kind_of(name: str) -> str {
+    for (end, kind) in [(".md", "text/markdown"), (".json", "application/json"), (".html", "text/html"), (".css", "text/css"), (".js", "text/javascript")] { if name.ends_with(end) { return kind.clone() } }
+    "text/plain"
+}
+
+priv fn files_under(folder: str, before: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(folder)? { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort_by({ a, b => a.0.cmp(b.0) })
+    for (name, dir) in names {
+        if name.starts_with(".") || name == "install" { continue }
+        if dir { files_under("$folder/$name", "$before$name/", mut out)? } else { out.push("$before$name") }
+    }
+}
+
+/// A folder that is not there, or `on` false: no skills, and the server does not speak of them.
+pub fn Skills.read(folder: str, on: bool) -> Skills needs { std.sys.Fs, Log } {
+    let s = Skills { all: [], files: [] }
+    if folder.is_empty() || !on { return s }
+    try {
+        let found: Vec<str> = []
+        files_under(folder, "", mut found)?
+        for main in found {
+            if !main.ends_with("/SKILL.md") || std.text.count(main, "/") != 1 { continue }
+            let name = main[0..main.len() - 9].clone()
+            let own: Vec<str> = [main.clone()]
+            for f in found { if f.starts_with("$name/") && f != main { own.push(f.clone()) } }
+            let one = Skill { uri: "skill://$main", frontmatter: std.Map.new(), resources: [] }
+            for f in own {
+                let raw = std.sys.Fs.read_regular_bounded("$folder/$f", 1_000_000)?
+                let text_ = std.text.from_utf8_lossy(raw.view_of())
+                if f == main { one.frontmatter = head_of(text_) }
+                one.resources.push(SkillFile { uri: "skill://$f", digest: "sha256:${std.enc.hex_str(std.crypto.sha256(raw.view_of()))}", size: raw.len() })
+                s.files.push(Shown { uri: "skill://$f", name: f.clone(), kind: kind_of(f), text: text_ })
+            }
+            s.all.push(one)
+        }
+    } catch { std.sys.IoError { kind, path } => { Log.line(.Warn, "the skills cannot be read: $kind $path"); return Skills { all: [], files: [] } } }
+    s
+}
+
+@derive(std.Json)
+priv struct Listed { @std.Json(rename: "cacheScope") scope_: str = "public", skills: Vec<Skill>, @std.Json(rename: "ttlMs") ttl: i64 = TTL }
+@derive(std.Json)
+priv struct Got { @std.Json(rename: "cacheScope") scope_: str = "public", skill: Skill, @std.Json(rename: "ttlMs") ttl: i64 = TTL }
+@derive(std.Json)
+priv struct Uri { uri: str = "" }
+
+/// The answer to `skills/list` and `skills/get` as JSON; the second value is an error of the asker; both empty = another method.
+pub fn Skills.answer(s: Skills, method: str, params: str) -> (str, str) {
+    if s.all.is_empty() { return ("", "") }
+    if method == "skills/list" { return (std.json.encode(Listed { skills: s.all.clone() }), "") }
+    if method != "skills/get" { return ("", "") }
+    let want = match (try std.json.decode<Uri>(params)) { .Ok(u) => u.uri, .Err(_) => "" }
+    for k in s.all { if k.uri == want { return (std.json.encode(Got { skill: k.clone() }), "") } }
+    ("", if s.find(want) is .Some(_) { "skills/get takes the URI of a SKILL.md" } else { "unknown skill resource: ${short(want, 200)}" })
+}
+
+/// Only files read at the start have an address, so no address leads out of the folder.
+pub fn Skills.find(s: Skills, uri: str) -> Option<u64> {
+    for i in 0..s.files.len() { if s.files[i].uri == uri { return .Some(i) } }
+    .None
+}
+
+test "the head of a skill" {
+    let h = head_of("---\nname: ki\ndescription: \"Ask: the index\"\nmetadata:\n  author: x\n  b: y\n---\n# T\nno: head\n")
+    assert h.get_cloned("name") == .Some("ki") && h.get_cloned("description") == .Some("Ask: the index")
+    assert h.get_cloned("metadata") == .Some("author: x\n  b: y") && h.len() == 3
+    assert head_of("# no head\na: b").is_empty() && head_of("---\na: b\n").is_empty()
+}

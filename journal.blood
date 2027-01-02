@@ -13,7 +13,7 @@ pub fn about_of(given: std.Map<str, std.json.Value>, words: bool) -> str {
 }
 
 /// Everything the front keeps under one lock: who may come in, who sits on the admin pages, the journal.
-pub struct Bureau { people: People, hall: office.Hall, book: office.Book, from: str }
+pub struct Bureau { people: People, hall: office.Hall, book: office.Book, from: str, meter: Meter, calls: Calls }
 
 pub fn Bureau.note(mut b: Bureau, e: office.Entry) needs { std.sys.Fs, std.sys.Clock, Log } {
     let was = b.book.broken.clone()
@@ -21,8 +21,10 @@ pub fn Bureau.note(mut b: Bureau, e: office.Entry) needs { std.sys.Fs, std.sys.C
     if !b.book.broken.is_empty() && b.book.broken != was { Log.line(.Error, "the journal cannot be written: ${b.book.broken}") }
 }
 
-/// One line for the call and one for each call inside it.
+/// One line for the call and one for each call inside it; and the lines of code it gave are counted.
 pub fn Bureau.note_call(mut b: Bureau, who_: str, tool: str, got: Answer, ms: i64, note_: str) needs { std.sys.Fs, std.sys.Clock, Log } {
+    let many = b.meter.charge(who_, got.lines, got.files, office.now_text())
+    if !many.is_empty() { Log.line(.Warn, many); if !b.book.folder.is_empty() { b.note(act_of(who_, "alert", "", false, many)) } }
     if b.book.folder.is_empty() { return }
     let why = if got.bad { short(clean(got.text), 200) } else { note_.clone() }
     b.note(office.Entry { n: 0, at: "", prev: "", who: who_.clone(), act: "call", tool: short(tool, 60), about: got.about.clone(), ms, ok: !got.bad, note: why })

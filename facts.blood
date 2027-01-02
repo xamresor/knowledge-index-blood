@@ -20,7 +20,7 @@ pub fn code_folder(sources: str, project: str, path: str) -> Option<str> needs {
 /// One read-only git command in the folder of a file. The folder holds what people committed, so nothing its own settings
 /// name may run: no hooks, no monitor, no repository hidden inside the repository.
 priv fn git(file: str, args: [str]) -> Option<str> needs { Log, std.sys.Process } { git_run(file, args, true) }
-priv fn git_at(file: str, args: [str]) -> Option<str> needs { Log, std.sys.Process } { git_run(file, args, false) }
+pub fn git_at(file: str, args: [str]) -> Option<str> needs { Log, std.sys.Process } { git_run(file, args, false) }
 
 priv fn git_run(file: str, args: [str], name_it: bool) -> Option<str> needs { Log, std.sys.Process } {
     let at = file.rfind("/") ?? 0
@@ -59,11 +59,11 @@ priv fn hidden_file(path: str) -> bool { last_of(path, "/").starts_with(".env") 
 priv fn report(mut c: pg.Conn, x: Graph, g: Grantee, seen: [bool], routes_: [Contract], sources: str, project: str, path: str, line: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Fs, Log, std.sys.Process } fails { pg.Error } {
     let f = ask(mut c, "SELECT size, mtime, encode(sha256(convert_to(content, 'UTF8')), 'hex') FROM code_files WHERE project = $$1 AND path = $$2", [text(project), text(path)])?
     let out = "$project:$path"
-    let lean = !g.all
+    let lean = !g.all || !g.source
     match code_folder(sources, project, path) {
         .Some(file) => {
-            out.push("\ngit: ${match last_commit(file, !lean) { .Some(l) => l, .None => "(no git checkout of this file on the server)" }}")
-            if line > 0 { out.push("\nline $line: ${match blamed(file, line, !lean) { .Some(l) => l, .None => "(no such line, or git cannot tell)" }}") }
+            out.push("\ngit: ${match last_commit(file, !lean) { .Some(l) => l.told(), .None => "(no git checkout of this file on the server)" }}")
+            if line > 0 { out.push("\nline $line: ${match blamed(file, line, !lean) { .Some(l) => l.told(), .None => "(no such line, or git cannot tell)" }}") }
         }
         .None => out.push("\ngit: (this server holds no checkouts)")
     }
@@ -97,33 +97,57 @@ priv fn stamp_of(seconds: f64) -> str { std.time.format_rfc3339(std.time.Timesta
 
 priv const SHAPE: str = "%H%x1f%aI%x1f%an%x1f%ae%x1f%G?%x1f%GS"
 
+/// A commit as `_meta` tells it. The fields stand in the order of the alphabet: the receipt of an answer counts on it.
+@derive(std.Json)
+pub struct Commit {
+    @std.Json(omit_empty: true)
+    author: Option<str> = .None
+    @std.Json(omit_empty: true)
+    author_email: Option<str> = .None
+    @std.Json(omit_empty: true)
+    commit: Option<str> = .None
+    @std.Json(omit_empty: true)
+    committed: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    date: Option<str> = .None
+    @std.Json(omit_empty: true)
+    signature: Option<str> = .None
+    @std.Json(omit_empty: true)
+    signer: Option<str> = .None
+}
+
 /// `who`: may the caller read who wrote it? A commit's author is a claim: anybody can write any name there.
-priv fn told_commit(row: str, who: bool, signed: bool) -> Option<str> {
+priv fn commit_of(row: str, who: bool, signed: bool) -> Option<Commit> {
     let p = row.trim().split("\u{1f}")
     if p.len() != 6 || p[0].len() < 40 { return .None }
-    let name = if who { " · author (claimed) ${p[2]} <${p[3]}>" } else { "" }
-    let signer = if who && (p[4] == "G" || p[4] == "U") && !p[5].is_empty() { " · signer ${p[5]}" } else { "" }
-    .Some("${p[0]} · ${p[1]}$name · signature ${signature(p[4], signed)}$signer")
+    let signer: Option<str> = if who && (p[4] == "G" || p[4] == "U") && !p[5].is_empty() { .Some(p[5].clone()) } else { .None }
+    .Some(Commit { commit: .Some(p[0].clone()), date: .Some(p[1].clone()), author: if who { .Some(p[2].clone()) } else { .None }, author_email: if who { .Some(p[3].clone()) } else { .None }, signature: .Some(signature(p[4], signed)), signer })
+}
+
+pub fn Commit.told(c: Commit) -> str {
+    if c.committed is .Some(_) { return "(in no commit yet)" }
+    let name = if c.author is .Some(a) { " · author (claimed) $a <${c.author_email ?? ""}>" } else { "" }
+    "${c.commit ?? ""} · ${c.date ?? ""}$name · signature ${c.signature ?? ""}${if c.signer is .Some(s) { " · signer $s" } else { "" }}"
 }
 
 priv fn has_signature(file: str, commit: str) -> bool needs { Log, std.sys.Process } {
     match git_at(file, ["cat-file", "commit", commit.clone()]) { .Some(t) => { let end = t.find("\n\n") ?? t.len(); t[0..end].contains("\ngpgsig") }, .None => false }
 }
 
-priv fn last_commit(file: str, who: bool) -> Option<str> needs { Log, std.sys.Process } {
+pub fn last_commit(file: str, who: bool) -> Option<Commit> needs { Log, std.sys.Process } {
     let .Some(row) = git(file, ["log", "-1", "--format=$SHAPE"]) else { return .None }
-    told_commit(row, who, has_signature(file, row[0..std.num.min(row.len(), 40)]))
+    commit_of(row, who, has_signature(file, row[0..std.num.min(row.len(), 40)]))
 }
 
 /// The commit that last changed one line.
-priv fn blamed(file: str, line: u64, who: bool) -> Option<str> needs { Log, std.sys.Process } {
+pub fn blamed(file: str, line: u64, who: bool) -> Option<Commit> needs { Log, std.sys.Process } {
     // --no-textconv: a committed .gitattributes may name a filter, and its program must not run here
     let .Some(out) = git(file, ["blame", "--porcelain", "--no-textconv", "-L", "$line,$line"]) else { return .None }
     if out.len() < 40 { return .None }
     let commit = out[0..40].clone()
-    if std.text.trim_matches(commit, "0").is_empty() { return .Some("(in no commit yet)") }
+    if std.text.trim_matches(commit, "0").is_empty() { return .Some(Commit { committed: .Some(false) }) }
     let .Some(row) = git_at(file, ["log", "--no-walk", "--format=$SHAPE", commit.clone()]) else { return .None }
-    told_commit(row, who, has_signature(file, commit))
+    commit_of(row, who, has_signature(file, commit))
 }
 
 pub fn file_info(mut c: pg.Conn, x: Graph, g: Grantee, sources: str, path: str, route: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Fs, Log, std.sys.Process } fails { pg.Error } {

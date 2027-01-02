@@ -49,52 +49,130 @@ pub fn folder_to_regex(path: str) -> str {
     out
 }
 
-/// `path_rx` and `folder_rx` narrow the files, empty = any.
-pub struct GrepAsk { pattern: str, path_rx: str, folder_rx: str, fold: bool, most: u64, mode: str }
+/// `path_rx` and `folder_rx` narrow the files, empty = any. `most`: lines of code, or files; `each`: lines of one document.
+/// `context`: lines around a match. `brief`: a file's name once, its lines below. `exact`: accents count in documents, too.
+pub struct GrepAsk { pattern: str, path_rx: str, folder_rx: str, fold: bool, most: u64, each: u64, mode: str, context: u64 = 0, brief: bool = false, exact: bool = false, wide: u64 = 300 }
+
+priv struct GrepHit { line: u64, text: str }
+
+priv fn one_line(at: str, keys: [u64], brief: bool, n: u64, t: str, sign: str) -> str {
+    let safe = if n <= keys.len() && keys[n - 1] > 0 { KEY_LINE.clone() } else { t.clone() }
+    if brief { "  $n${if sign == ":" { ": " } else { "- " }}$safe\n" } else { "$at$sign$n$sign$safe\n" }
+}
+
+/// The matches of one file as lines of an answer. `rows`: the whole text, needed for the lines around a match and for a
+/// file that holds a private key; no line of a key is ever shown.
+priv fn shown(at: str, hits: [GrepHit], rows: [str], around: u64, brief: bool) -> str {
+    let keys = key_rows(rows)
+    let out = if brief { "$at\n" } else { "" }
+    if around == 0 || rows.is_empty() {
+        // one line: its place and its text fit on one row
+        if brief && hits.len() == 1 { return "$at:${one_line(at, keys, true, hits[0].line, hits[0].text.trim_start(), ":").trim_start()}" }
+        for h in hits { out.push(one_line(at, keys, brief, h.line, h.text.trim_start(), ":")) }
+        return out
+    }
+    let next: u64 = 1
+    for i in 0..hits.len() {
+        let n = hits[i].line
+        let from = std.num.max(if n > around { n - around } else { 1 }, next)
+        if next > 1 && from > next { out.push(if brief { "  --\n" } else { "--\n" }) }
+        for k in from..n { out.push(one_line(at, keys, brief, k, short(rows[k - 1], 300), "-")) }
+        out.push(one_line(at, keys, brief, n, hits[i].text, ":"))
+        let end = std.num.min(n + around, rows.len())
+        if i + 1 < hits.len() { end = std.num.min(end, hits[i + 1].line - 1) }
+        for k in n + 1..end + 1 { out.push(one_line(at, keys, brief, k, short(rows[k - 1], 300), "-")) }
+        next = end + 1
+    }
+    out
+}
+
+/// SQL: a line, of a long one the `wide` characters around the first match.
+priv fn around_match(line: str, op: str, wide: u64) -> str {
+    let how = if op == "~*" { "i" } else { "c" }
+    "CASE WHEN length($line) <= $wide THEN $line WHEN NOT $line $op $$1 THEN left($line, $wide) || '…' ELSE (SELECT CASE WHEN p > 1 THEN '…' ELSE '' END || substr($line, p, $wide) || '…' FROM (SELECT greatest(regexp_instr($line, $$1, 1, 1, 0, '$how') - ${wide / 3}, 1) AS p) q) END"
+}
+
+/// The matching lines of these texts, at most `each` of one, with the number of all: hash -> (lines, all).
+priv fn doc_lines(mut c: pg.Conn, hashes: [str], rx: str, op: str, each: u64, wide: u64) -> std.Map<str, (Vec<GrepHit>, u64)> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let out = std.Map.new<str, (Vec<GrepHit>, u64)>()
+    let r = ask(mut c, "SELECT s.hash, s.n, ${around_match("s.line", op, wide)}, s.total FROM (SELECT d.hash, x.n, x.line, row_number() OVER (PARTITION BY d.hash ORDER BY x.n) AS k, count(*) OVER (PARTITION BY d.hash) AS total FROM doc_content d CROSS JOIN LATERAL regexp_split_to_table(d.doc, E'\\n') WITH ORDINALITY AS x(line, n) WHERE d.hash = ANY ($$2::text[]) AND x.line $op $$1) s WHERE s.k <= $each ORDER BY s.hash, s.n", [text(rx), list(hashes)])?
+    for i in 0..r.len() {
+        let (had, _) = out.get_cloned(r.s(i, 0)) ?? ([], 0)
+        had.push(GrepHit { line: r.int(i, 1).to_u64(), text: r.s(i, 2) })
+        out.insert(r.s(i, 0), (had, r.int(i, 3).to_u64()))
+    }
+    out
+}
+
+priv fn rows_of_text(t: str) -> Vec<str> { std.text.lines(t) }
 
 /// Lines of the indexed code and documents. The place is checked before the text is read, so a hidden file is
-/// neither shown nor counted. In documents a letter stands for its accented forms too, in code it is exact.
-pub fn grep(mut c: pg.Conn, g: Grantee, only: [str], a: GrepAsk, code: bool, docs: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+/// neither shown nor counted. In documents a letter stands for its accented forms too, in code it is exact. Code stops at
+/// `most` lines; of the documents every one that matches is named, with its first lines.
+pub fn grep(mut c: pg.Conn, g: Grantee, only: [str], a: GrepAsk, code: bool, docs: bool, mut led: Ledger) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let bare = if a.pattern.starts_with("(?i)") { a.pattern[4..a.pattern.len()].clone() } else { a.pattern.clone() }
     let exact = for_postgres(bare)
     let op = if a.fold || a.pattern.starts_with("(?i)") { "~*" } else { "~" }
     let out = ""
     let total: u64 = 0
     let files: u64 = 0
+    let papers: u64 = 0
     let silent: u64 = 0      // halves of the index that hold no text at all
-    for part in 0..2 {
-        let is_code: bool = part == 0
-        let rx = if is_code { exact.clone() } else { any_accent(exact) }
-        if (is_code && !code) || (!is_code && !docs) { continue }
-        if if is_code { no_code_text(mut c)? } else { no_docs_text(mut c)? } {
-            out.push("${if is_code { NO_CODE_TEXT } else { NO_DOCS_TEXT }}\n")
-            silent += 1
-            continue
+    if code {
+        if no_code_text(mut c)? { out.push("$NO_CODE_TEXT\n"); silent += 1 } else {
+            let rx = "(?n)$exact"
+            let f = ask(mut c, "SELECT project, path, position('PRIVATE KEY' IN content) > 0 FROM code_files WHERE content $op $$1 AND ($$2 = '' OR path ~ $$2) AND ($$3 = '' OR path ~ $$3) AND path !~ '(^|/)\\.env' AND path !~ '(^|/)bootstrap/cache/' ORDER BY project, path COLLATE \"C\"", [text(rx), text(a.path_rx), text(a.folder_rx)])?
+            for i in 0..f.len() {
+                let project = f.s(i, 0)
+                let path = f.s(i, 1)
+                if !g.sees(project, path) || (only.len() > 0 && !has(only, project)) { continue }
+                files += 1
+                if total >= a.most { continue }
+                let at = "$project:$path"
+                if a.mode == "files" { total += 1; led.place(project, path, 0, false); out.push("$at\n"); continue }
+                let m = ask(mut c, "SELECT x.n, ${around_match("x.line", op, 300)} FROM code_files s CROSS JOIN LATERAL regexp_split_to_table(s.content, E'\\n') WITH ORDINALITY AS x(line, n) WHERE s.project = $$2 AND s.path = $$3 AND x.line $op $$1 ORDER BY x.n LIMIT ${if a.mode == "count" { 100_000u64 } else { a.most - total }}", [text(exact), text(project), text(path)])?
+                if a.mode == "count" { total += 1; led.place(project, path, 0, false); out.push("$at:${m.len()}\n"); continue }
+                let hits: Vec<GrepHit> = []
+                for k in 0..m.len() { hits.push(GrepHit { line: m.int(k, 0).to_u64(), text: m.s(k, 1) }); led.place(project, path, m.int(k, 0).to_u64(), false) }
+                total += hits.len()
+                let rows: Vec<str> = if a.context > 0 || f.s(i, 2) == "t" { file_lines(mut c, project, path)? } else { [] }
+                if a.context > 0 && !a.brief && !out.is_empty() { out.push("--\n") }
+                let block = shown(at, hits, rows, a.context, a.brief)
+                led.prints(project, path, std.text.count(block, "\n") - (if a.brief && !(hits.len() == 1 && a.context == 0) { 1u64 } else { 0u64 }))
+                out.push(block)
+            }
         }
-        let sql = if is_code { "SELECT project, path, '' FROM code_files WHERE content $op $$1 AND ($$2 = '' OR path ~ $$2) AND ($$3 = '' OR path ~ $$3) AND path !~ '(^|/)\\.env' AND path !~ '(^|/)bootstrap/cache/' ORDER BY project, path COLLATE \"C\"" }
-            else { "SELECT substr(d.collection, 4), d.path, d.hash FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection LIKE 'ki-%' AND t.doc $op $$1 AND ($$2 = '' OR d.path ~ $$2) AND ($$3 = '' OR d.path ~ $$3) ORDER BY 1, d.path COLLATE \"C\"" }
-        let f = ask(mut c, sql, [text("(?n)$rx"), text(a.path_rx), text(a.folder_rx)])?
-        for i in 0..f.len() {
-            let project = f.s(i, 0)
-            let path = f.s(i, 1)
-            if !g.sees(project, path) || (only.len() > 0 && !has(only, project)) { continue }
-            files += 1
-            if total >= a.most { continue }
-            let at = if is_code { "$project:$path" } else { "ki-$project/$path" }
-            if a.mode == "files" { total += 1; out.push("$at\n"); continue }
-            let from = if is_code { "SELECT content AS t FROM code_files WHERE project = $$2 AND path = $$3" } else { "SELECT doc AS t FROM doc_content WHERE hash = $$3 AND $$2 <> ''" }
-            let m = ask(mut c, "SELECT x.n, left(x.line, 300) FROM ($from) s CROSS JOIN LATERAL regexp_split_to_table(s.t, E'\\n') WITH ORDINALITY AS x(line, n) WHERE x.line $op $$1 ORDER BY x.n LIMIT ${if a.mode == "count" { 100_000u64 } else { a.most - total }}", [text(rx), text(project), text(if is_code { path.clone() } else { f.s(i, 2) })])?
-            if a.mode == "count" { total += 1; out.push("$at:${m.len()}\n"); continue }
-            for k in 0..m.len() {
-                if total >= a.most { break }
-                total += 1
-                out.push("$at:${m.s(k, 0)}:${m.s(k, 1).trim_start()}\n")
+    }
+    let lines: u64 = 0
+    if docs {
+        if no_docs_text(mut c)? { out.push("$NO_DOCS_TEXT\n"); silent += 1 } else {
+            let rx = if a.exact { exact.clone() } else { any_accent(exact) }
+            let f = ask(mut c, "SELECT substr(d.collection, 4), d.path, d.hash, position('PRIVATE KEY' IN t.doc) > 0 FROM doc_documents d JOIN doc_content t ON t.hash = d.hash WHERE d.active AND d.collection LIKE 'ki-%' AND t.doc $op $$1 AND ($$2 = '' OR d.path ~ $$2) AND ($$3 = '' OR d.path ~ $$3) ORDER BY 1, d.path COLLATE \"C\"", [text("(?n)$rx"), text(a.path_rx), text(a.folder_rx)])?
+            let mine: Vec<u64> = []
+            let hashes: Vec<str> = []
+            for i in 0..f.len() { if g.sees(f.s(i, 0), f.s(i, 1)) && (only.len() == 0 || has(only, f.s(i, 0))) { mine.push(i); hashes.push(f.s(i, 2)) } }
+            papers = mine.len()
+            let names: Option<Names> = if a.brief && papers > 0 { .Some(names_of(shelf(mut c, g, [])?)) } else { .None }
+            let found = if a.mode == "files" || papers == 0 { std.Map.new<str, (Vec<GrepHit>, u64)>() } else { doc_lines(mut c, hashes, rx, op, a.each, a.wide)? }
+            for i in mine {
+                let project = f.s(i, 0)
+                let path = f.s(i, 1)
+                let at = if names is .Some(n) { n.short(project, path) } else { "ki-$project/$path" }
+                if a.mode == "files" { led.place(project, path, 0, true); out.push("$at\n"); continue }
+                let (hits, all) = found.get_cloned(f.s(i, 2)) ?? ([], 0)
+                lines += all
+                if a.mode == "count" { led.place(project, path, 0, true); out.push("$at:$all\n"); continue }
+                for h in hits { led.place(project, path, h.line, true) }
+                let rows: Vec<str> = if a.context > 0 || f.s(i, 3) == "t" { rows_of_text(body_of(mut c, f.s(i, 2))?) } else { [] }
+                if a.context > 0 && !a.brief && !out.is_empty() && !hits.is_empty() { out.push("--\n") }
+                out.push(shown(at, hits, rows, a.context, a.brief))
+                if all > hits.len() { out.push("${if a.brief { "  (" } else { "($at: " }}${all - hits.len()} more lines of it: raise 'limit')\n") }
             }
         }
     }
     // nothing could be searched: say only that
     if silent > 0 && silent == (if code { 1u64 } else { 0u64 }) + (if docs { 1u64 } else { 0u64 }) { return std.text.trim_end(out) }
-    if total == 0 {
+    if files + papers == 0 {
         if a.path_rx.is_empty() && a.folder_rx.is_empty() { return "${out}(no matches)" }
         // a wrong folder must not read like a text that is nowhere
         let f = ask(mut c, "SELECT project, path FROM code_files WHERE $$3 <> '' AND ($$1 = '' OR path ~ $$1) AND ($$2 = '' OR path ~ $$2) UNION ALL SELECT substr(collection, 4), path FROM doc_documents WHERE $$4 <> '' AND active AND collection LIKE 'ki-%' AND ($$1 = '' OR path ~ $$1) AND ($$2 = '' OR path ~ $$2)",
@@ -102,31 +180,94 @@ pub fn grep(mut c: pg.Conn, g: Grantee, only: [str], a: GrepAsk, code: bool, doc
         for i in 0..f.len() { if g.sees(f.s(i, 0), f.s(i, 1)) && (only.len() == 0 || has(only, f.s(i, 0))) { return "${out}(no matches)" } }
         return "${out}(no indexed file you may see fits this 'path' or 'glob'; paths start at the project's folder, as in app/Models)"
     }
-    if total >= a.most { out.push("\n(stopped at ${a.most} lines, $files files match: raise 'limit' or narrow the pattern)") } else { out.push("\n($files files match)") }
+    if total >= a.most { out.push("\n(stopped at ${a.most} lines, $files files match: raise 'limit' or narrow the pattern)") } else if files > 0 { out.push("\n($files files match)") }
+    if papers > 0 { out.push("\n($papers documents match, all of them are here${if a.mode == "files" { "" } else { "; $lines lines" }})") }
     out
 }
 
-/// `a/b.ts:12` -> the path and the line.
-pub fn split_line(path: str) -> (str, u64) {
-    let p = path.trim()
-    if (try p.rfind(":")) is .Ok(at) {
-        let tail = p[at + 1..p.len()].clone()
-        let first = tail.split("-")[0].clone()
-        if (try pg.decode_i64(first)) is .Ok(n) { if n > 0 { return (p[0..at].clone(), n.to_u64()) } }
+/// One line for each document of a list: where the pattern stands in it, or that it does not.
+pub fn grep_listed(mut c: pg.Conn, g: Grantee, wanted: [str], a: GrepAsk, mut led: Ledger) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, Refused } {
+    if wanted.is_empty() || wanted.len() > 200 { fail Refused { why: "grep: 'docs' is a list of 1-200 document names" } }
+    for w in wanted { if w.trim().is_empty() || w.len() > 500 { fail Refused { why: "grep: 'docs' is a list of 1-200 document names" } } }
+    if no_docs_text(mut c)? { return NO_DOCS_TEXT.clone() }
+    let bare = if a.pattern.starts_with("(?i)") { a.pattern[4..a.pattern.len()].clone() } else { a.pattern.clone() }
+    let rx = if a.exact { for_postgres(bare) } else { any_accent(for_postgres(bare)) }
+    let op = if a.fold || a.pattern.starts_with("(?i)") { "~*" } else { "~" }
+    let s = shelf(mut c, g, [])?
+    let n = names_of(s)
+    let hash = std.Map.new<str, str>()
+    for d in s.docs.values_view() { hash.insert("ki-${d.project}/${d.path}", d.hash.clone()) }
+    let asked: Vec<(str, str)> = []          // the name as written -> the document, or why there is none
+    let seen: Vec<str> = []
+    let hashes: Vec<str> = []
+    for w in wanted {
+        let name = std.text.join(std.text.split_whitespace(w), " ")
+        let hit = n.resolve(name)
+        let one = if hit.len() == 1 { "ki-${n.docs[hit[0]].0}/${n.docs[hit[0]].1}" } else if hit.is_empty() { "!no document of this name" } else { "!${n.many(name, hit)}" }
+        let key = if one.starts_with("!") { name.clone() } else { one.clone() }
+        if has(seen, key) { continue }
+        seen.push(key)
+        if hash.get_cloned(one) is .Some(h) { hashes.push(h) }
+        asked.push((name, one))
     }
-    (p, 0)
+    let found = if hashes.is_empty() { std.Map.new<str, (Vec<GrepHit>, u64)>() } else { doc_lines(mut c, hashes, rx, op, a.each + 6, a.wide)? }
+    let out = ""
+    let good: u64 = 0
+    for (name, one) in asked {
+        if one.starts_with("!") { out.push("\n- $name: ${one[1..one.len()]}"); continue }
+        let (hits, all) = found.get_cloned(hash.get_cloned(one) ?? "") ?? ([], 0)
+        let cut_at = one.find("/") ?? 0
+        let project = one[3..cut_at].clone()
+        let file = one[cut_at + 1..one.len()].clone()
+        if hits.is_empty() { led.place(project, file, 0, true); out.push("\n- $name: no match"); continue }
+        good += 1
+        let keys = key_rows(rows_of_text(body_of(mut c, hash.get_cloned(one) ?? "")?))
+        let some: Vec<str> = []
+        let rest: Vec<str> = []
+        for i in 0..hits.len() {
+            let k = hits[i].line
+            if i < a.each { led.place(project, file, k, true); some.push("L$k: ${if k <= keys.len() && keys[k - 1] > 0 { KEY_LINE.clone() } else { short(hits[i].text.trim(), 120) }}") } else if rest.len() < 5 { rest.push("L$k") }
+        }
+        let more = if rest.is_empty() { "" } else { "  (also ${std.text.join(rest, ", ")}${if all > a.each + rest.len() { " and ${all - a.each - rest.len()} more" } else { "" }})" }
+        out.push("\n- $name: ${std.text.join(some, " | ")}$more")
+    }
+    "${asked.len()} documents asked about, $good match$out"
 }
 
+priv fn line_number(t: str) -> u64 { if t.starts_with("-") || t.starts_with("+") { return 0 }; match (try pg.decode_i64(t)) { .Ok(n) => if n > 0 { n.to_u64() } else { 0 }, .Err(_) => 0 } }
+
+/// `a/b.ts:12` -> the path, the line and how many: `:12-40` is a range, `:12:5` five lines from 12. 0 = not said.
+pub fn split_line(path: str) -> (str, u64, u64) {
+    let p = path.trim()
+    let .Ok(at) = try p.rfind(":") else { return (p, 0, 0) }
+    let tail = p[at + 1..p.len()].clone()
+    let head = p[0..at].clone()
+    if (try tail.find("-")) is .Ok(k) {
+        let from = line_number(tail[0..k])
+        let to = line_number(tail[k + 1..tail.len()])
+        if from > 0 { return (head, from, if to >= from { to - from + 1 } else { 0 }) }
+    }
+    let last = line_number(tail)
+    if last == 0 { return (p, 0, 0) }
+    if (try head.rfind(":")) is .Ok(k) {
+        let first = line_number(head[k + 1..head.len()])
+        if first > 0 { return (head[0..k].clone(), first, last) }
+    }
+    (head, last, 0)
+}
+
+/// Lines with their numbers. An answer that starts inside a private key leaves the key's lines out.
 priv fn numbered(rows: [str], from: u64, count: u64) -> str {
     let out = ""
+    let keys = key_rows(rows)
     let end = std.num.min(from - 1 + count, rows.len())
-    for i in from - 1..end { out.push("${i + 1}| ${short(rows[i], 1000)}\n") }
+    for i in from - 1..end { out.push("${i + 1}| ${if keys[i] > 0 && keys[i] < from { KEY_LINE.clone() } else { short(rows[i], 1000) }}\n") }
     if end < rows.len() { out.push("... (more below: line ${end + 1} of ${rows.len()})") }
     out
 }
 
-pub fn code_read(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    let (p, at) = split_line(path)
+pub fn code_read(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64, mut led: Ledger) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let (p, at, many) = split_line(path)
     let project = ""
     let rel = p.clone()
     if (try p.find(":")) is .Ok(k) { project = p[0..k].clone(); rel = p[k + 1..p.len()].clone() }
@@ -137,15 +278,37 @@ pub fn code_read(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64) -
         let rows = file_lines(mut c, r.s(i, 0), r.s(i, 1))?
         let from = std.num.max(if line > 0 { line } else { at }, 1)
         if from > rows.len() { return "(the file has ${rows.len()} lines)" }
-        return "${r.s(i, 0)}:${r.s(i, 1)}:$from\n${numbered(rows, from, count)}"
+        let n = if count > 0 { count } else if many > 0 { std.num.min(many, 400) } else { 80 }
+        led.place(r.s(i, 0), r.s(i, 1), from, false)
+        led.prints(r.s(i, 0), r.s(i, 1), std.num.min(n, rows.len() - from + 1))
+        return "${r.s(i, 0)}:${r.s(i, 1)}:$from\n${numbered(rows, from, n)}"
     }
     if no_code_text(mut c)? { return NO_CODE_TEXT.clone() }
     "(no such file in the indexed code you may see: $path)"
 }
 
-pub fn docs_get(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64, section: str, whole: bool) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
-    let (p, at) = split_line(path)
-    let want = p.replace("qmd://", "")
+/// How much of a document `docs_get` gives when nothing is said: lines after a line, the length up to which it comes whole, and
+/// the characters a part stops at (0 = only lines count).
+pub struct Reading { lines: u64, whole: u64, part: u64 }
+
+/// How many of `count` lines from `from` stay within so many characters; one line always does.
+priv fn fitting(rows: [str], from: u64, count: u64, room: u64) -> u64 {
+    if room == 0 { return count }
+    let size: u64 = 0
+    for k in 0..count {
+        if from + k > rows.len() { break }
+        size += rows[from + k - 1].char_count() + "${from + k}".len() + 3
+        if size > room && k > 0 { return k }
+    }
+    count
+}
+
+pub fn docs_get(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64, section: str, whole: bool, usual: Reading, mut led: Ledger) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let (p, at, many) = split_line(path)
+    let n = names_of(shelf(mut c, g, [])?)
+    let hit = n.resolve(p)
+    if hit.len() > 1 { return "(${n.many(p, hit)})" }
+    let want = if hit.len() == 1 { "ki-${n.docs[hit[0]].0}/${n.docs[hit[0]].1}" } else { p.replace("qmd://", "") }
     let r = ask(mut c, "SELECT substr(collection, 4), path, title, hash FROM doc_documents WHERE active AND collection LIKE 'ki-%' AND (collection || '/' || path = $$1 OR ($$1 NOT LIKE 'ki-%' AND (path = $$1 OR right($$1, length(path) + 1) = '/' || path OR right(path, length($$1) + 1) = '/' || $$1 OR left(hash, 6) = ltrim($$1, '#')))) ORDER BY collection || '/' || path <> $$1, length(path) DESC", [text(want)])?
     for i in 0..r.len() {
         if !g.sees(r.s(i, 0), r.s(i, 1)) { continue }
@@ -154,26 +317,21 @@ pub fn docs_get(mut c: pg.Conn, g: Grantee, path: str, line: u64, count: u64, se
         let rows = std.text.lines(body)
         let head = "ki-${r.s(i, 0)}/${r.s(i, 1)}\nTitle: ${r.s(i, 2)}\n---\n"
         let from = if line > 0 { line } else { at }
-        if !section.is_empty() {
-            let key = fold(std.text.trim_matches(section, "# "))
-            for k in 0..rows.len() {
-                if !rows[k].starts_with("#") || !fold(rows[k]).contains(key) { continue }
-                let level = rows[k].len() - std.text.trim_matches(rows[k], "#").len()
-                let end = k + 1
-                while end < rows.len() && !(rows[end].starts_with("#") && rows[end].len() - std.text.trim_matches(rows[end], "#").len() <= level) { end += 1 }
-                return "$head${numbered(rows, k + 1, std.num.min(end - k, 400))}"
-            }
-            return "$head(no heading holds '$section')"
+        if !section.trim().is_empty() {
+            let heads = headings(rows)
+            let .Some(s) = part_named(rows, heads, section) else { return "$head(no heading holds '$section'; the headings:)\n${outline(heads)}" }
+            led.place(r.s(i, 0), r.s(i, 1), s.from, true)
+            let long = s.to - s.from + 1
+            return "$head${if s.path.len() > 1 { "Section: ${way_of(s.path)}\n" } else { "" }}${numbered(rows[0..s.to], s.from, if count > 0 { std.num.min(long, count) } else { fitting(rows, s.from, std.num.min(long, 400), usual.part) })}"
         }
         if from > 0 {
             if from > rows.len() { return "$head(the document has ${rows.len()} lines)" }
-            return "$head${numbered(rows, from, count)}"
+            led.place(r.s(i, 0), r.s(i, 1), from, true)
+            return "$head${numbered(rows, from, if count > 0 { count } else if many > 0 { std.num.min(many, 400) } else { fitting(rows, from, usual.lines, usual.part) })}"
         }
-        if whole || body.len() <= 16_000 { return "$head${numbered(rows, 1, std.num.max(rows.len(), 1))}" }
-        let out = "$head(${rows.len()} lines; headings:)\n"
-        for k in 0..rows.len() { if rows[k].starts_with("#") { out.push("${k + 1}| ${short(rows[k], 200)}\n") } }
-        out.push("\n${numbered(rows, 1, 30)}")
-        return out
+        led.place(r.s(i, 0), r.s(i, 1), 0, true)
+        if whole || usual.whole == 0 || body.len() <= usual.whole { return "$head${numbered(rows, 1, std.num.max(rows.len(), 1))}" }
+        return "$head(${rows.len()} lines; headings:)\n${outline(headings(rows))}\n${numbered(rows, 1, 30)}"
     }
     "(document not found in your projects)"
 }
@@ -186,7 +344,20 @@ test "a pattern and a glob are written for Postgres" {
     assert folder_to_regex("a.b") == "^a\\.b(/|$$)"
     assert glob_to_regex("contracts/**") == "^contracts/.*$$"
     assert glob_to_regex("лог*.md") == "(^|/)лог[^/]*\\.md$$"
-    let (p, n) = split_line("web:src/a.ts:12-40")
-    assert p == "web:src/a.ts"
-    assert n == 12
+    assert split_line("web:src/a.ts:12-40") == ("web:src/a.ts", 12, 29)
+    assert split_line("web:src/a.ts:12:5") == ("web:src/a.ts", 12, 5)
+    assert split_line("web:src/a.ts:12") == ("web:src/a.ts", 12, 0)
+    for p in ["web:src/a.ts", "a.ts:-5", "a.ts:0", "a.ts:x-3", "a.ts:"] { assert split_line(p) == (p.clone(), 0, 0) }
+}
+
+test "the lines around a match, each once, and no line of a key" {
+    let rows = ["one", "two", "three", "four", "five", "-----BEGIN PRIVATE KEY-----", "MIIEabc", "-----END PRIVATE KEY-----"]
+    let all: Vec<GrepHit> = []
+    for i in 0..rows.len() { all.push(GrepHit { line: i + 1, text: rows[i].clone() }) }
+    assert shown("a:b", [all[1].clone(), all[2].clone()], rows, 1, false) == "a:b-1-one\na:b:2:two\na:b:3:three\na:b-4-four\n"
+    assert shown("a:b", [all[0].clone(), all[3].clone()], rows, 1, true) == "a:b\n  1: one\n  2- two\n  3- three\n  4: four\n  5- five\n"
+    assert shown("a:b", [all[0].clone(), all[4].clone()], rows, 1, false) == "a:b:1:one\na:b-2-two\n--\na:b-4-four\na:b:5:five\na:b-6-$KEY_LINE\n"
+    assert fitting(rows, 1, 5, 0) == 5 && fitting(rows, 1, 5, 20) == 2 && fitting(rows, 1, 5, 1) == 1
+    assert shown("a:b", [all[1].clone()], rows, 0, true) == "a:b:2: two\n"
+    assert shown("a:b", [all[6].clone()], rows, 0, false) == "a:b:7:$KEY_LINE\n"
 }

@@ -9,6 +9,8 @@ deploy/
 deploy.sh
 restart.sh
 run-dev.sh
-docs/
+docs/*
+!docs/parity.md
 tests/*
 !tests/test_sso.py
+!tests/test_parity.py

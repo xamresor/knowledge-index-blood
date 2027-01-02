@@ -45,13 +45,30 @@ priv fn find(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str) -
     if same.is_empty() { other } else { same }
 }
 
-priv fn nothing(symbol: str) -> str { "(no symbol named '$symbol' in the projects you may see; try search, or grep for exact text)" }
+/// Nothing has this name: the names that hold it, the shortest first.
+priv fn nothing(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let none = "(no symbol named '${short(symbol, 200)}' in the projects you may see; try search, or grep for exact text)"
+    let name = symbol.trim()
+    if (try name.rfind(":")) is .Ok(at) { name = name[at + 1..name.len()].clone() }
+    name = std.text.trim_matches(name.replace("()", ""), ".")
+    if name.char_count() < 3 { return none }
+    let r = ask(mut c, "SELECT n.label, n.type, n.project, coalesce(n.attrs->>'source_file', ''), n.id FROM nodes n WHERE n.build_id = $$1::bigint AND n.type <> 'domain' AND strpos(lower(n.label), $$2) > 0 ORDER BY length(n.label), n.seq LIMIT 400", [text("$build"), text(std.text.lower(name))])?
+    let near: Vec<str> = []
+    for i in 0..r.len() {
+        let n = Node { id: r.s(i, 4), label: r.s(i, 0), kind: r.s(i, 1), project: r.s(i, 2), src: r.s(i, 3) }
+        if !sees_node(g, n) || (only.len() > 0 && !has(only, n.project)) { continue }
+        let line = "- ${n.label} (${n.kind}) ${n.project}:${n.src}"
+        if !has(near, line) { near.push(line) }
+        if near.len() == 10 { break }
+    }
+    if near.is_empty() { none } else { "(no symbol is named '${short(symbol, 200)}'. Names that hold it, ask for one of them:)\n${std.text.join(near, "\n")}" }
+}
 
 priv fn more_note(n: u64) -> str { if n > 3 { "\n\n(+${n - 3} more with this name: pin one as project:Name or Class.method)" } else { "" } }
 
 pub fn explain(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let found = find(mut c, build, g, only, symbol)?
-    if found.is_empty() { return nothing(symbol) }
+    if found.is_empty() { return nothing(mut c, build, g, only, symbol)? }
     let out = if found.len() > 1 { "'$symbol' names ${found.len()} symbols; the answer for each:\n\n" } else { "" }
     for k in 0..std.num.min(found.len(), 3) {
         let n = found[k].clone()
@@ -76,7 +93,7 @@ pub fn explain(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str)
 /// Backwards over the edges that carry a dependency, two steps deep by default.
 pub fn affected(mut c: pg.Conn, build: i64, g: Grantee, only: [str], symbol: str, depth: u64) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let found = find(mut c, build, g, only, symbol)?
-    if found.is_empty() { return nothing(symbol) }
+    if found.is_empty() { return nothing(mut c, build, g, only, symbol)? }
     let out = if found.len() > 1 { "'$symbol' names ${found.len()} symbols; the answer for each:\n\n" } else { "" }
     for k in 0..std.num.min(found.len(), 3) {
         let n = found[k].clone()
@@ -134,6 +151,9 @@ pub fn routes_of(mut c: pg.Conn, g: Grantee) -> Vec<Contract> needs { std.sys.Ne
     out
 }
 
+/// What `contracts` says when nothing fits.
+pub const NO_ROUTE: str = "(no route holds all these words)"
+
 pub fn contracts(mut c: pg.Conn, g: Grantee, q: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let words: Vec<str> = []
     for w in std.text.split_whitespace(std.text.lower(q)) { words.push(std.text.trim_matches(w, "/")) }
@@ -146,7 +166,7 @@ pub fn contracts(mut c: pg.Conn, g: Grantee, q: str) -> str needs { std.sys.Net,
         for w in words { if !hay.contains(w) { ok = false } }
         if ok { hits.push(k) }
     }
-    if hits.is_empty() { return "(no route holds all these words)" }
+    if hits.is_empty() { return NO_ROUTE.clone() }
     hits.sort_by({ a, b => if a.callers.len() != b.callers.len() { b.callers.len().cmp(a.callers.len()) } else { a.uri.cmp(b.uri) } })
     let out = ""
     for i in 0..std.num.min(hits.len(), 20) {
@@ -154,7 +174,8 @@ pub fn contracts(mut c: pg.Conn, g: Grantee, q: str) -> str needs { std.sys.Net,
         if i > 0 { out.push("\n\n") }
         out.push("${k.method} /${k.uri}")
         if !(k.name ?? "").is_empty() { out.push("  [${k.name ?? ""}]") }
-        out.push("  (${k.project})\n  action: ${k.action}  @ ${k.defined ?? ""}")
+        out.push("  (${k.project})\n  action: ${k.action}${if (k.defined ?? "").is_empty() { "" } else { "  @ ${k.defined ?? ""}" }}")
+        if !k.middleware.is_empty() { out.push("\n  middleware: ${std.text.join(k.middleware, ", ")}") }
         let from: Vec<str> = []
         for s in k.callers { from.push("${s.repo} ${s.at}") }
         out.push("\n  callers: ${if from.is_empty() { "none found" } else { std.text.join(from, "; ") }}")

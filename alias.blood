@@ -1,0 +1,73 @@
+/// Old names in a question: a table says what a thing is called now, and the new name is added to the question. The
+/// documents are not touched. `KI_ALIASES` names the file, the one of the Python server: `[[alias]]` with `from` and `to`.
+namespace kib
+
+pub struct Alias { from: str, to: str }
+
+priv fn quoted(line: str, key: str) -> Option<str> {
+    if !line.starts_with(key) { return .None }
+    let rest = line[key.len()..line.len()].trim()
+    if !rest.starts_with("=") { return .None }
+    let v = rest[1..rest.len()].trim()
+    for q in ["\"", "'"] {
+        if !v.starts_with(q) { continue }
+        let body = v[1..v.len()].clone()
+        let end = body.find(q) ?? (return .None)
+        return .Some(body[0..end].trim().clone())
+    }
+    .None
+}
+
+/// Only tables of `from` and `to` lines: the rest of TOML has no place in this file.
+pub fn read_aliases(text: str) -> Vec<Alias> {
+    let out: Vec<Alias> = []
+    let from = ""
+    let to = ""
+    for raw in std.text.lines("$text\n[[alias]]") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            if !from.is_empty() && !to.is_empty() { out.push(Alias { from: from.clone(), to: to.clone() }) }
+            from = ""
+            to = ""
+        }
+        if quoted(line, "from") is .Some(v) { from = v }
+        if quoted(line, "to") is .Some(v) { to = v }
+    }
+    out
+}
+
+/// Does the text hold this name as a whole? `/srv/oldname` holds `oldname`, `oldname-2` does not.
+priv fn holds(text: str, name: str) -> bool {
+    let t = std.text.lower(text)
+    let n = std.text.lower(name)
+    let from: u64 = 0
+    while (try t.find_from(n, from)) is .Ok(at) {
+        let before = true
+        for c in t[0..at].chars() { before = !(std.text.is_alphanumeric(c) || c == '_' || c == '-') }
+        let after_ = true
+        for c in t[at + n.len()..t.len()].chars() { after_ = !(std.text.is_alphanumeric(c) || c == '_' || c == '-'); break }
+        if before && after_ { return true }
+        from = at + std.num.max(n.len(), 1)
+        while from < t.len() && !t.is_char_boundary(from) { from += 1 }
+        if from >= t.len() { return false }
+    }
+    false
+}
+
+/// The words the table adds to this question.
+pub fn added(q: str, table: [Alias]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in table {
+        if !holds(q, a.from) { continue }
+        for w in std.text.split_whitespace(a.to) { if !holds(q, w) && !has(out, w) { out.push(w.clone()) } }
+    }
+    out
+}
+
+test "an old name brings the new one" {
+    let t = read_aliases("# x\n[[alias]]\nfrom = \"Old\" # was\nto = 'new newer'\n[[alias]]\nfrom = \"only\"\n")
+    assert t.len() == 1
+    assert added("where is /srv/old now", t) == ["new", "newer"]
+    assert added("where is old new", t) == ["newer"]
+    for q in ["older", "old-2", "my_old", "", "ūold"] { assert added(q, t).is_empty() }
+}

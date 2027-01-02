@@ -233,11 +233,11 @@ priv fn keys_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: 
     let rows: Vec<html.Html> = []
     let (fixed, ring) = std.sync.Shared.with_mutex(bureau) { mut b => { b.people.refresh(); (b.people.fixed.clone(), b.people.ring.clone()) } }
     for g in fixed {
-        let rights = "${if g.write { "writes to the inbox" } else { "reads" }}${if g.admin { ", admin" } else { "" }}"
+        let rights = "${if g.write { "writes to the inbox" } else { "reads" }}${if g.source { "" } else { ", no source code" }}${if g.admin { ", admin" } else { "" }}"
         rows.push(key_row(v, whos, g.name, sees_text(g.all, g.projects, g.rules.len() > 0), rights, "the access file", "", !has(ring.blocked, g.name), ""))
     }
     for k in ring.keys {
-        let rights = "${if k.write { "writes to the inbox" } else { "reads" }}${if k.admin { ", admin" } else { "" }}"
+        let rights = "${if k.write { "writes to the inbox" } else { "reads" }}${if k.source { "" } else { ", no source code" }}${if k.admin { ", admin" } else { "" }}"
         rows.push(key_row(v, whos, k.name, sees_text(k.projects.contains("*"), k.projects, false), rights, "${k.by}, ${k.made}", k.until, !k.off, if !k.off && !k.works(today) { "ended" } else { "" }))
     }
     let boxes: Vec<html.Html> = []
@@ -246,7 +246,7 @@ priv fn keys_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: 
     let bad = office.note(wrong, true)
     let down = office.note(f.down, true)
     let form = v.form.clone()
-    show(v, "/admin/keys", "People and keys", html"$top$bad$down<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th><th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset><fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
+    show(v, "/admin/keys", "People and keys", html"$top$bad$down<div class=\"scroll\"><table><thead><tr><th>Name</th><th>State</th><th></th><th>Sees</th><th>Rights</th><th>Ends</th><th class=\"n\">Questions, 30 days</th><th>Last one</th><th>Made by</th></tr></thead><tbody>$rows</tbody></table></div><h2>A new key</h2><form class=\"stack\" method=\"post\" action=\"/admin/keys\"><input type=\"hidden\" name=\"form\" value=\"$form\"><label class=\"f\">Name, for the journal<input name=\"name\" required maxlength=\"40\" pattern=\"[A-Za-z0-9._\\-]+\" autocomplete=\"off\"></label><fieldset><legend>Sees</legend><label><input type=\"checkbox\" name=\"all\" value=\"1\">everything, new projects too</label>$boxes</fieldset><fieldset><legend>Rights</legend><label><input type=\"checkbox\" name=\"write\" value=\"1\">may put files into the inbox</label><label><input type=\"checkbox\" name=\"nosource\" value=\"1\">no source code: names, files and lines only</label><label><input type=\"checkbox\" name=\"admin\" value=\"1\">may open these admin pages</label></fieldset><label class=\"f\">Last day it works (empty: no end)<input type=\"date\" name=\"until\"></label><div><button class=\"main\">Make the key</button></div></form>")
 }
 
 priv fn key_row(v: Visit, used: [Count], name: str, sees: str, rights: str, from: str, until: str, on: bool, word: str) -> html.Html {
@@ -276,8 +276,8 @@ priv fn make_key(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, f: F
         else if projects.is_empty() && !admin_ { "Choose what this key may see: everything, or at least one project." } else { "" }
     if !wrong.is_empty() { return keys_page(bureau, v, f, .None, wrong) }
     let .Some(secret) = office.new_secret() else { return keys_page(bureau, v, f, .None, "The server has no random numbers just now.") }
-    let key = office.Key { name: name.clone(), sha256: office.sha(secret), projects, write: !office.field(sent, "write").is_empty(), admin: admin_, made: office.now_text()[0..10].clone(), by: v.who.clone(), until }
-    let what = "$name: ${sees_text(key.projects.contains("*"), key.projects, false)}${if key.write { ", writes" } else { "" }}${if admin_ { ", admin" } else { "" }}"
+    let key = office.Key { name: name.clone(), sha256: office.sha(secret), projects, write: !office.field(sent, "write").is_empty(), source: office.field(sent, "nosource").is_empty(), admin: admin_, made: office.now_text()[0..10].clone(), by: v.who.clone(), until }
+    let what = "$name: ${sees_text(key.projects.contains("*"), key.projects, false)}${if key.write { ", writes" } else { "" }}${if key.source { "" } else { ", no source code" }}${if admin_ { ", admin" } else { "" }}"
     let bad = std.sync.Shared.with_mutex(bureau) { mut b => {
         b.people.refresh()
         let known = false
@@ -375,7 +375,7 @@ priv fn journal_page(bureau: std.sync.Shared<std.sync.Mutex<Bureau>>, v: Visit, 
     let before = if n > 1 { let h = "/admin/journal?page=${n - 1}$words"; html"<a href=\"$h\">Newer</a>" } else { html"" }
     let after = if got.len() > ROWS { let h = "/admin/journal?page=${n + 1}$words"; html"<a href=\"$h\">Older</a>" } else { html"" }
     let checked = if office.field(a, "check").is_empty() { html"" } else {
-        let c = office.check(v.folder)
+        let c = office.check(v.folder, std.sync.Shared.with_mutex(bureau) { mut b => b.book.last.clone() })
         if c.bad.is_empty() { office.note("Checked ${c.lines} lines of ${c.days} days: each follows the one before it, none was changed or taken out by hand.", false) }
             else { office.note("Checked ${c.lines} lines of ${c.days} days, and something is wrong: ${std.text.join(c.bad, "; ")}.", true) }
     }
